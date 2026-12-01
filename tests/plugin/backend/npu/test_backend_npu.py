@@ -1316,9 +1316,10 @@ def test_mla_interleaved_rope_forward_backward(heads, width, inverse):
 @pytest.mark.parametrize("sparse", [False, True])
 @pytest.mark.parametrize("sink_level", [0.0, 32.0, 110.0])
 def test_packed_csa_teacher_mass_and_masked_gradients(sparse, sink_level):
-    from transformer_engine.plugin.core.backends.vendor.npu import packed_csa
+    from transformer_engine.plugin.core.manager import get_default_manager
 
-    # All three rows share two compressed keys. Only the first row is valid.
+    manager = get_default_manager()
+
     device = "npu"
     iq = torch.ones(3, 1, 4, device=device, requires_grad=True)
     ik = torch.tensor(
@@ -1339,7 +1340,8 @@ def test_packed_csa_teacher_mass_and_masked_gradients(sparse, sink_level):
             2,
         )
     )
-    _, loss = packed_csa.attention_with_loss(
+    _, loss = manager.call(
+        "packed_csa_attention_with_loss",
         q,
         kv,
         sink,
@@ -1354,7 +1356,6 @@ def test_packed_csa_teacher_mass_and_masked_gradients(sparse, sink_level):
         1.0,
         padding,
     )
-    # Non-negligible rows have a uniform teacher. At 32 only dense retains the row.
     expected = iq.sum() * 0 + ik.sum() * 0 + w.sum() * 0
     if sink_level == 0 or (not sparse and sink_level == 32):
         logits = (iq[0] @ ik.T) * w[0]
@@ -1375,7 +1376,9 @@ def test_packed_csa_teacher_mass_and_masked_gradients(sparse, sink_level):
 
 @requires_npu
 def test_packed_csa_bf16_topk_near_tie():
-    from transformer_engine.plugin.core.backends.vendor.npu import packed_csa
+    from transformer_engine.plugin.core.manager import get_default_manager
+
+    manager = get_default_manager()
 
     device = "npu"
     q = torch.zeros(1, 2, 128, dtype=torch.bfloat16, device=device)
@@ -1388,7 +1391,8 @@ def test_packed_csa_bf16_topk_near_tie():
     upstream = (dots * (w.float() * scale).to(w.dtype).float().T).sum(0)
     late_scale = (dots * w.float().T).sum(0) * scale
     assert upstream.argmax().item() == 0 and late_scale.argmax().item() == 1
-    topk = packed_csa.indexer_topk(
+    topk = manager.call(
+        "packed_csa_indexer_topk",
         q,
         k,
         w,
@@ -1402,8 +1406,8 @@ def test_packed_csa_bf16_topk_near_tie():
     values = torch.tensor([[2.0], [8.0]], device=device, requires_grad=True)
     query = torch.zeros(1, 1, 1, device=device)
     sink = torch.zeros(1, device=device)
-    out = packed_csa.attention(query, values, sink, topk, 1.0)
-    old = packed_csa.attention(query, values, sink, late_scale.argmax().reshape(1, 1), 1.0)
+    out = manager.call("packed_csa_attention", query, values, sink, topk, 1.0)
+    old = manager.call("packed_csa_attention", query, values, sink, late_scale.argmax().reshape(1, 1), 1.0)
     torch.testing.assert_close(out, query.new_tensor([[1.0]]))
     torch.testing.assert_close(old, query.new_tensor([[4.0]]))
     torch.testing.assert_close(
@@ -1418,7 +1422,9 @@ def test_packed_csa_bf16_topk_near_tie():
 @pytest.mark.parametrize("sparse", [True, False])
 def test_packed_csa_student_log_probability_clipping(sparse):
     import math
-    from transformer_engine.plugin.core.backends.vendor.npu import packed_csa
+    from transformer_engine.plugin.core.manager import get_default_manager
+
+    manager = get_default_manager()
 
     device = "npu"
     iq = torch.ones(1, 1, 4, device=device, requires_grad=True)
@@ -1428,7 +1434,8 @@ def test_packed_csa_student_log_probability_clipping(sparse):
     kv = torch.zeros(2, 4, device=device)
     weights = torch.ones(1, 1, device=device)
     keys = ids if sparse else (ids[:, 0], ids[:, 1] + 1, 2)
-    _, loss = packed_csa.attention_with_loss(
+    _, loss = manager.call(
+        "packed_csa_attention_with_loss",
         q,
         kv,
         q.new_zeros(1),
