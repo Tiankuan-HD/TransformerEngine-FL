@@ -1454,3 +1454,125 @@ def test_packed_csa_student_log_probability_clipping(sparse):
     torch.testing.assert_close(loss, loss.new_tensor(floor / 2 - math.log(2)))
     (grad,) = torch.autograd.grad(loss, iq)
     torch.testing.assert_close(grad, torch.zeros_like(iq), atol=1e-6, rtol=0)
+
+
+def test_packed_dsa_indexer_explicit_disable_overrides_environment(monkeypatch):
+    from unittest.mock import Mock
+
+    from transformer_engine.plugin.core.backends.vendor.npu import npu
+
+    monkeypatch.setenv("NVTE_NPU_NATIVE_PACKED_CSA", "1")
+    native = Mock(side_effect=AssertionError("native indexer must be disabled"))
+    monkeypatch.setattr(npu, "_native_packed_csa_indexer", native)
+    q = torch.empty(0, 1, 128, device="cpu")
+    k = torch.empty(0, 128, device="cpu")
+    weights = torch.empty(0, 1, device="cpu")
+    lengths = torch.empty(0, dtype=torch.int32, device="cpu")
+    result = npu.packed_csa_indexer_topk(
+        q,
+        k,
+        weights,
+        lengths,
+        lengths,
+        0,
+        512,
+        1.0,
+        document_layout=object(),
+        use_native=False,
+    )
+    assert result.shape == (0, 512)
+    native.assert_not_called()
+
+
+@pytest.mark.parametrize("choice", [None, False, True])
+def test_packed_indexer_kl_choice_precedes_environment(monkeypatch, choice):
+    from unittest.mock import Mock
+
+    from transformer_engine.plugin.core.backends.vendor.npu import npu
+
+    monkeypatch.setenv("NVTE_NPU_NATIVE_PACKED_CSA", "1")
+    native = Mock(return_value=(object(), object()))
+    monkeypatch.setattr(npu, "_native_packed_csa_attention", native)
+    q = torch.ones((1, 1, 2), device="cpu")
+    k = q[:, 0]
+    ids = torch.zeros((1, 1), device="cpu", dtype=torch.int32)
+    options = {} if choice is None else {"use_indexer_kl": choice}
+    result = npu.packed_csa_attention_with_loss(
+        q, k, q.new_zeros(1), ids, 1.0, q, k, q.new_ones((1, 1)), k,
+        ids, 0, 1.0, None, document_layout=object(), **options,
+    )
+    if choice is None:
+        native.assert_called_once()
+        assert result is native.return_value
+    else:
+        native.assert_not_called()
+        assert result[1].item() == 0.0
+
+
+@requires_npu
+@pytest.mark.parametrize("all_padding", [False, True])
+def test_packed_dsa_fused_sparse_kl(monkeypatch, all_padding):
+    from transformer_engine.plugin.core.manager import get_default_manager
+
+    pytest.importorskip("triton")
+    if not hasattr(torch_npu, "npu_lightning_indexer_grad"):
+        pytest.skip("LightningIndexerGrad is unavailable")
+    monkeypatch.setenv("NVTE_NPU_NATIVE_PACKED_CSA", "1")
+
+    native_grad = torch_npu.npu_lightning_indexer_grad
+    sparse_modes = []
+
+    def track_native_grad(query, key, dy, indices, weights, **kwargs):
+        sparse_modes.append(kwargs["sparse_mode"])
+        padding_key = key.size(1) - 1
+        assert ((indices >= 0) & (indices <= padding_key)).all()
+        assert torch.count_nonzero(key[:, padding_key]) == 0
+        padding_slots = indices == padding_key
+        assert padding_slots.any()
+        assert torch.count_nonzero(dy.masked_select(padding_slots)) == 0
+        return native_grad(query, key, dy, indices, weights, **kwargs)
+
+    monkeypatch.setattr(torch_npu, "npu_lightning_indexer_grad", track_native_grad)
+
+    torch.manual_seed(501)
+    q_rows, k_rows, heads, dim, topk = 67, 96, 64, 128, 512
+    device, dtype = "npu", torch.bfloat16
+    iq = (torch.randn(q_rows, heads, dim, device=device, dtype=dtype) * 0.4).requires_grad_()
+    ik = (torch.randn(k_rows, dim, device=device, dtype=dtype) * 0.4).requires_grad_()
+    weights = (torch.randn(q_rows, heads, device=device, dtype=dtype) * 0.125).requires_grad_()
+    q = torch.randn(q_rows, 4, 16, device=device, dtype=dtype).requires_grad_()
+    kv = torch.randn(k_rows + 8, 16, device=device, dtype=dtype).requires_grad_()
+    sink = torch.randn(4, device=device)
+    # Use rank-major indices which cannot be inferred from the local row number.
+    keys = torch.randperm(k_rows, device=device, dtype=torch.int32).repeat(q_rows, 1)
+    keys = torch.nn.functional.pad(keys, (0, topk - k_rows), value=-1)
+    keys[0] = -1
+    keys[1, 4] = -1
+    padding = torch.arange(q_rows, device=device) == q_rows - 1
+    if all_padding:
+        padding.fill_(True)
+    window = torch.arange(k_rows, k_rows + 8, device=device, dtype=torch.int32).expand(q_rows, 8)
+    indices = torch.cat((keys, window), dim=-1).masked_fill(padding[:, None], -1)
+
+    def run(fused):
+        output, loss = get_default_manager().call(
+            "packed_csa_attention_with_loss",
+            q, kv, sink, indices, 0.25, iq, ik, weights, kv[:k_rows],
+            keys, 8, dim**-0.5, padding, document_layout=object(), use_indexer_kl=fused,
+        )
+        grads = torch.autograd.grad(loss * 0.037, (iq, ik, weights, q, kv), allow_unused=True)
+        return output, loss, grads
+
+    ref_out, ref_loss, ref_grads = run(False)
+    output, loss, grads = run(True)
+    assert sparse_modes == [0]
+    torch.testing.assert_close(output, ref_out, rtol=0, atol=0)
+    torch.testing.assert_close(loss, ref_loss, rtol=1e-5, atol=1e-5)
+    for got, ref in zip(grads[:3], ref_grads[:3]):
+        if all_padding:
+            torch.testing.assert_close(got, torch.zeros_like(got), atol=0, rtol=0)
+            torch.testing.assert_close(got, ref, atol=0, rtol=0)
+        else:
+            relative_error = (got.float() - ref.float()).norm() / ref.float().norm()
+            assert float(relative_error) < 0.01
+    assert grads[3:] == ref_grads[3:] == (None, None)
