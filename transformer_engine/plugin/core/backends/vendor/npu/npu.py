@@ -2192,13 +2192,49 @@ def _doc_indices(starts, lengths, width, capacity):
     return indices.masked_fill((columns >= lengths[:, None]) | (indices >= capacity), -1)
 
 
+@lru_cache(maxsize=32)
+def _log_dsa_indexer_dispatch(path, detail=""):
+    from ....logger_manager import get_logger
+
+    logger = get_logger()
+    message = f"DSA Indexer Top-K path={path}"
+    if detail:
+        logger.warning(f"{message} ({detail})")
+    else:
+        logger.info(message)
+
+
 @torch.no_grad()
-def packed_csa_indexer_topk(q, k, weights, starts, lengths, max_keys, topk, scale, *, document_layout=None):
+def packed_csa_indexer_topk(
+    q,
+    k,
+    weights,
+    starts,
+    lengths,
+    max_keys,
+    topk,
+    scale,
+    *,
+    document_layout=None,
+    use_native=None,
+):
     """Select document-relative compressed key indices with the supplied causal lengths."""
-    if _native_enabled(document_layout):
+    try_native = _native_enabled(document_layout) if use_native is None else use_native
+    if try_native and document_layout is not None:
         result = _native_packed_csa_indexer(q, k, weights, topk, scale, document_layout)
         if result is not None:
+            if use_native is not None:
+                _log_dsa_indexer_dispatch("npu_lightning_indexer")
             return result
+    if use_native is not None:
+        detail = ""
+        if use_native:
+            detail = (
+                f"native input contract declined: q={tuple(q.shape)}/{q.dtype}, "
+                f"k={tuple(k.shape)}/{k.dtype}, weights={weights.dtype}, topk={topk}, "
+                f"document_layout={document_layout is not None}"
+            )
+        _log_dsa_indexer_dispatch("reference", detail)
     width = min(max_keys, k.shape[0])
     result = torch.full((q.shape[0], topk), -1, device=q.device, dtype=torch.int32)
     if width:
@@ -2212,13 +2248,13 @@ def packed_csa_indexer_topk(q, k, weights, starts, lengths, max_keys, topk, scal
     return result
 
 
-def _packed_attention_reference(q, kv, sink, indices, scale):
+def _packed_attention_reference(q, kv, sink, indices, scale, *, return_probs=False):
     selected = _gather(kv, indices)
     scores = torch.bmm(q.float(), selected.transpose(1, 2)) * scale
     scores = scores.masked_fill(indices[:, None, :] < 0, -torch.inf)
     logits = torch.cat((scores, sink.float().view(1, -1, 1).expand(*scores.shape[:2], 1)), dim=-1)
     probs = torch.softmax(logits, dim=-1)[..., :-1]
-    return torch.bmm(probs, selected).to(q.dtype).flatten(1), logits
+    return torch.bmm(probs, selected).to(q.dtype).flatten(1), probs if return_probs else logits
 
 
 def packed_csa_attention(q, kv, sink, indices, scale, *, document_layout=None):
@@ -2240,6 +2276,17 @@ def packed_csa_attention(q, kv, sink, indices, scale, *, document_layout=None):
     )
 
 
+@lru_cache(maxsize=2)
+def _log_dsa_indexer_kl_dispatch(fused):
+    from ....logger_manager import get_logger
+
+    logger = get_logger()
+    if fused:
+        logger.info("DSA Indexer KL path=triton+lightning_indexer_grad")
+    else:
+        logger.warning("DSA Indexer KL path=reference (native input contract declined)")
+
+
 def packed_csa_attention_with_loss(
     q,
     kv,
@@ -2256,9 +2303,14 @@ def packed_csa_attention_with_loss(
     padding,
     *,
     document_layout=None,
+    use_indexer_kl=None,
 ):
-    """Return packed outputs and the sum of KL divergences on valid query rows."""
-    if _native_enabled(document_layout):
+    """Return packed outputs and the sum of KL divergences on valid query rows.
+
+    An omitted Indexer choice preserves the legacy combined attention/KL provider.
+    Explicit choices select the per-model Indexer path below.
+    """
+    if use_indexer_kl is None and _native_enabled(document_layout):
         result = _native_packed_csa_attention(
             q, kv, sink, scale, document_layout, (iq, ik, weights, index_scale)
         )
@@ -2266,6 +2318,32 @@ def packed_csa_attention_with_loss(
             return result
     sparse = torch.is_tensor(loss_keys)
     width = loss_keys.shape[-1] if sparse else min(loss_keys[2], ik.shape[0])
+    fused_kl = (
+        use_indexer_kl
+        and sparse
+        and iq.device.type == "npu"
+        and iq.dtype == torch.bfloat16
+        and iq.dtype == ik.dtype == weights.dtype
+        and iq.shape[1] <= 64
+        and iq.shape[2] == 128
+        and iq.shape[0] > 0
+        and ik.shape[0] > 0
+        and 1 <= width <= 2048
+        and not torch.npu.is_current_stream_capturing()
+        and find_spec("triton") is not None
+        and hasattr(_get_torch_npu(), "npu_lightning_indexer_grad")
+    )
+    if use_indexer_kl and sparse and not fused_kl:
+        _log_dsa_indexer_kl_dispatch(False)
+    if fused_kl:
+        from .triton_dsa_indexer import SparseIndexerKLLoss, kl_rows
+
+        _log_dsa_indexer_kl_dispatch(True)
+        native_ik = ik
+        if padding is not None:
+            loss_keys = loss_keys.masked_fill(padding[:, None], -1)
+            padding = None
+        loss_keys = loss_keys.contiguous()
     kv, ik, compressed_kv = kv.float(), ik.float(), compressed_kv.float()
     if sparse:
         weights = (weights.float() * index_scale).to(weights.dtype)
@@ -2275,7 +2353,14 @@ def packed_csa_attention_with_loss(
         keys = locations if sparse else _doc_indices(locations, lengths, width, ik.shape[0])
         if padded is not None:
             keys = keys.masked_fill(padded[:, None], -1)
-        out, logits = _packed_attention_reference(q, kv, sink, ids, scale)
+        out, teacher = _packed_attention_reference(q, kv, sink, ids, scale, return_probs=fused_kl)
+        if fused_kl:
+            with torch.no_grad():
+                mass = teacher[..., :width].sum(1)
+                scores = _index_scores(iq, _gather(ik, keys), weights, index_scale)
+                loss_rows, score_grad = kl_rows(scores, mass, keys)
+                return out, loss_rows.sum(), score_grad
+        logits = teacher
         valid = keys >= 0
         if not width:
             return out, (iq.sum() + ik.sum() + weights.sum()) * 0.0
@@ -2306,13 +2391,13 @@ def packed_csa_attention_with_loss(
         surrogate = -(grad_target * log_probs.clamp_min(-100.0)).sum()
         return out, loss.detach() + (surrogate - surrogate.detach())
 
-    outputs, losses = [], []
+    outputs, losses, score_grads = [], [], []
     for rows in _tiles(
         q.shape[0],
         max(width, indices.shape[1]),
         max(q.shape[1], kv.shape[-1], iq.shape[1], ik.shape[-1]),
     ):
-        out, loss = _checkpoint(
+        out, loss, *grads = _checkpoint(
             forward_chunk,
             q[rows],
             kv,
@@ -2328,7 +2413,11 @@ def packed_csa_attention_with_loss(
         )
         outputs.append(out)
         losses.append(loss)
-    return torch.cat(outputs), torch.stack(losses).sum()
+        score_grads.extend(grads)
+    loss = torch.stack(losses).sum()
+    if fused_kl:
+        loss = SparseIndexerKLLoss.apply(loss, torch.cat(score_grads), iq, native_ik, weights, loss_keys)
+    return torch.cat(outputs), loss
 
 
 def _native_enabled(layout):
