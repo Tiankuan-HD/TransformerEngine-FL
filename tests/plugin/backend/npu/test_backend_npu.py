@@ -1561,6 +1561,91 @@ def test_native_packed_csa_sparse_loss_forward_backward(monkeypatch):
 
 
 @requires_npu
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_npu_hadamard_padded_width_autocast(npu_backend, dtype):
+    width = 93
+    torch.manual_seed(913)
+    x = torch.randn(width, 17, device="npu", dtype=dtype).T.requires_grad_()
+    grad = torch.randn_like(x)
+    matrix = torch.tensor(
+        [[(-1) ** ((i & j).bit_count() % 2) for j in range(width)] for i in range(width)],
+        dtype=torch.float32,
+    )
+    scale = 0.09375
+    with torch.inference_mode():
+        npu_backend.hadamard_transform(x, scale)
+    with torch.autocast(device_type="npu", dtype=torch.bfloat16):
+        output = npu_backend.hadamard_transform(x, scale)
+    dx, = torch.autograd.grad(output, x, grad)
+    for actual, values in ((output, x), (dx, grad)):
+        expected = (values.detach().cpu().float() @ matrix * scale).to(dtype)
+        torch.testing.assert_close(actual.cpu(), expected, rtol=0.008, atol=0.001)
+
+
+@requires_npu
+def test_packed_csa_scatter_rows_without_native_symbol(monkeypatch):
+    import torch_npu
+
+    from transformer_engine.plugin.core.manager import get_default_manager
+
+    monkeypatch.delattr(torch_npu, "npu_scatter_nd_update_", raising=False)
+    rows = torch.tensor([2, 0], device="npu")
+    output = torch.zeros(3, 2, device=rows.device, dtype=torch.bfloat16)
+    values = output.new_tensor([[1, 2], [3, 4]])
+    get_default_manager().call("packed_csa_scatter_rows_", output, rows, values)
+    torch.testing.assert_close(output, output.new_tensor([[3, 4], [0, 0], [1, 2]]))
+
+
+@requires_npu
+def test_native_packed_csa_interleaved_group_gradients(monkeypatch):
+    from unittest.mock import patch
+
+    from transformer_engine.plugin.core.backends.vendor.npu import npu
+    from transformer_engine.plugin.core.manager import get_default_manager
+
+    pytest.importorskip("cann_ops_transformer")
+    manager = get_default_manager()
+    torch.manual_seed(891)
+    rows, heads, width, window, ratio = 32, 8, 512, 128, 4
+    q = torch.randn(rows, heads, width, device="npu", dtype=torch.bfloat16, requires_grad=True)
+    kv = torch.randn(rows + 5, width, device=q.device, dtype=q.dtype, requires_grad=True)
+    sink = torch.randn(heads, device=q.device, requires_grad=True)
+    segments = [[1, 9, 1, 9, 0, 2, 0], [12, 14, 12, 14, 2, 2, 2], [16, 28, 16, 28, 2, 5, 0]]
+    topk = torch.full((rows, 512), -1, dtype=torch.int32, device=q.device)
+    ids = topk.new_full((rows, 512 + window), -1)
+    for start, end, _, _, key_start, _, _ in segments:
+        for position in range(start, end):
+            length = position - start + 1
+            count = length // ratio
+            topk[position, :count] = torch.arange(count, device=q.device)
+            ids[position, :count] = topk[position, :count] + rows + key_start
+            ids[position, 512 : 512 + length] = torch.arange(
+                position, start - 1, -1, device=q.device
+            )
+    layout = (
+        topk.new_tensor(segments), rows, window, ratio, torch.arange(5, device=q.device), topk
+    )
+    upstream = torch.randn_like(q).flatten(1)
+
+    def run():
+        out = manager.call(
+            "packed_csa_attention", q, kv, sink, ids, width**-0.5, document_layout=layout
+        )
+        return (out, *torch.autograd.grad(out, (q, kv, sink), upstream))
+
+    monkeypatch.setenv("NVTE_NPU_NATIVE_PACKED_CSA", "0")
+    expected = run()
+    monkeypatch.setenv("NVTE_NPU_NATIVE_PACKED_CSA", "1")
+    with patch.object(npu, "_packed_attention_reference", side_effect=AssertionError("CSA fell back")):
+        actual = run()
+    padding = ids.eq(-1).all(dim=1)
+    for value, ref in zip(actual, expected):
+        assert (value.float() - ref.float()).norm() <= 0.02 * ref.float().norm() + 1e-6
+    assert actual[0][padding].count_nonzero() == 0
+    assert actual[1][padding].count_nonzero() == 0
+
+
+@requires_npu
 def test_batched_indexer_clips_cp_key_prefix(monkeypatch):
     from unittest.mock import patch
 

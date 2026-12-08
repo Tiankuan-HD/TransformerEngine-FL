@@ -70,6 +70,18 @@ def _check_npu_available() -> bool:
         return False
 
 
+@lru_cache(maxsize=16)
+@torch.inference_mode(False)
+def _hadamard_matrix(width, device):
+    """Materialize the leading square of the zero-padded Sylvester transform."""
+    matrix = torch.ones((1, 1), dtype=torch.float32, device="cpu")
+    while matrix.size(0) < width:
+        upper = torch.cat((matrix, matrix), dim=1)
+        lower = torch.cat((matrix, -matrix), dim=1)
+        matrix = torch.cat((upper, lower), dim=0)
+    return matrix[:width, :width].contiguous().to(device)
+
+
 def _get_torch_npu():
     """Ensure torch_npu is imported (activates NPU device support in PyTorch)."""
     import torch_npu  # noqa: F401
@@ -351,6 +363,21 @@ class NPUBackend(TEFLBackendBase):
         width = x.size(-1)
         padded_width = 1 << (width - 1).bit_length()
         rows_per_chunk = max(1, (8 * 1024 * 1024) // padded_width)
+        if (
+            x.device.type == "npu"
+            and x.dtype in (torch.bfloat16, torch.float16)
+            and 1 < width <= 256
+            and not torch.npu.matmul.allow_hf32
+            and not torch.npu.is_current_stream_capturing()
+        ):
+            matrix = _hadamard_matrix(width, x.device)
+            with torch.autocast(device_type="npu", enabled=False):
+                parts = [
+                    ((rows.float() @ matrix) * scale).to(x.dtype)
+                    for rows in x.reshape(-1, width).split(rows_per_chunk)
+                ]
+            result = parts[0] if len(parts) == 1 else torch.cat(parts)
+            return result.reshape_as(x)
         outputs = []
         for rows in x.reshape(-1, width).split(rows_per_chunk):
             values = torch.nn.functional.pad(rows.float(), (0, padded_width - width))
@@ -2440,10 +2467,13 @@ def _native_packed_csa_indexer(q, k, weights, topk, scale, layout):
     return out
 
 
-def _packed_indexer_rows(spans, device):
+def _row_selection(spans, device):
     if all(left[1] == right[0] for left, right in zip(spans, spans[1:])):
         return slice(spans[0][0], spans[-1][1])
-    return torch.tensor([i for start, end in spans for i in range(start, end)], device=device)
+    indices = []
+    for start, end in spans:
+        indices.extend(range(start, end))
+    return torch.tensor(indices, dtype=torch.long, device=device)
 
 
 def _batched_packed_indexer(q, k, weights, topk, ratio, spans):
@@ -2458,8 +2488,8 @@ def _batched_packed_indexer(q, k, weights, topk, ratio, spans):
     if not q_spans:
         return q.new_full((q.size(0), topk), -1, dtype=torch.int32)
 
-    q_rows = _packed_indexer_rows(q_spans, q.device)
-    k_rows = _packed_indexer_rows(k_spans, k.device)
+    q_rows = _row_selection(q_spans, q.device)
+    k_rows = _row_selection(k_spans, k.device)
     options = dict(
         cu_seqlens_q=_prefix(q_spans, q.device),
         cu_seqlens_k=_prefix(k_spans, k.device),
@@ -2643,14 +2673,36 @@ class _PackedCSAIndexerLoss(torch.autograd.Function):
         return dq * dloss, dk * dloss, dw * dloss, None, None, None, None, None
 
 
-def _rows(spans, device):
-    return torch.cat([torch.arange(start, end, device=device) for start, end in spans])
+def packed_csa_scatter_rows_(output, rows, values):
+    """Write disjoint physical rows of a packed attention output in place."""
+    scatter = getattr(_get_torch_npu(), "npu_scatter_nd_update_", None)
+    if scatter is None:
+        output[rows] = values
+        return output
+    return scatter(output, rows.unsqueeze(-1), values)
 
 
-def _row_selection(spans, device):
-    if len(spans) == 1:
-        return slice(*spans[0])
-    return _rows(spans, device)
+class _AssemblePackedRows(torch.autograd.Function):
+    """Restore disjoint document groups to their physical rows; leave padding zero."""
+
+    @staticmethod
+    def forward(ctx, num_rows, selections, *parts):
+        output = parts[0].new_zeros((num_rows, *parts[0].shape[1:]))
+        ctx.slices = tuple(rows if isinstance(rows, slice) else None for rows in selections)
+        ctx.save_for_backward(*(rows if torch.is_tensor(rows) else None for rows in selections))
+        for rows, part in zip(selections, parts):
+            if isinstance(rows, slice):
+                output[rows].copy_(part)
+            else:
+                get_default_manager().call("packed_csa_scatter_rows_", output, rows, part)
+        return output
+
+    @staticmethod
+    def backward(ctx, grad):
+        return None, None, *(
+            grad[span if span is not None else indices]
+            for span, indices in zip(ctx.slices, ctx.saved_tensors)
+        )
 
 
 def _prefix(spans, device):
@@ -2694,7 +2746,7 @@ def _native_packed_csa_attention(q, kv, sink, scale, layout, indexer_inputs=None
         return None
 
     device = q.device
-    output = None
+    selections, parts = [], []
     loss = None
     if indexer_inputs is not None:
         loss = sum(t.flatten()[:0].sum(dtype=torch.float32) for t in (iq, ik, weights))
@@ -2739,16 +2791,8 @@ def _native_packed_csa_attention(q, kv, sink, scale, layout, indexer_inputs=None
         out, mass = _PackedCSAAttention.apply(
             query, raw, compressed, sink, ids, opts, lengths, scale, teacher
         )
-        if (
-            qr[0][0] == 0
-            and qr[-1][1] == q.size(0)
-            and all(left[1] == right[0] for left, right in zip(qr, qr[1:]))
-        ):
-            output = out
-        else:
-            if output is None:
-                output = q.new_zeros(q.shape)
-            output = output.index_copy(0, _rows(qr, device), out)
+        selections.append(rows)
+        parts.append(out)
         if teacher:
             scaled = (weights[rows].float() * index_scale).to(weights.dtype).float()
             kl_opts = dict(
@@ -2783,4 +2827,8 @@ def _native_packed_csa_attention(q, kv, sink, scale, layout, indexer_inputs=None
                 )
                 return None
             loss = loss + value
+    if len(parts) == 1 and isinstance(selections[0], slice) and parts[0].size(0) == q.size(0):
+        output = parts[0]
+    else:
+        output = _AssemblePackedRows.apply(q.size(0), selections, *parts)
     return output.flatten(1), loss

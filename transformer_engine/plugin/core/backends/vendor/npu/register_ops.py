@@ -80,6 +80,15 @@ def register_builtins(registry) -> None:
             allow_fallback=False,
         ),
         OpImpl(
+            op_name="packed_csa_scatter_rows_",
+            impl_id="vendor.npu",
+            kind=BackendImplKind.VENDOR,
+            fn=_bind_is_available(npu.packed_csa_scatter_rows_, is_avail),
+            vendor="NPU",
+            priority=100,
+            allow_fallback=False,
+        ),
+        OpImpl(
             op_name="packed_csa_indexer_topk",
             impl_id="vendor.npu",
             kind=BackendImplKind.VENDOR,
