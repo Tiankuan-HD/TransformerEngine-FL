@@ -1281,3 +1281,316 @@ class TestNPUGEMMActivationDimensions:
             if trans_b:
                 dbias_ref = dy_ref.reshape(-1, 64).sum(0).to(dtype)
                 assert_close(dbias, dbias_ref, dtype, msg="bias gradient")
+
+
+@requires_npu
+@pytest.mark.parametrize("inverse", [False, True])
+@pytest.mark.parametrize("heads,width", [(1, 32), (5, 128), (3, 896)])
+def test_mla_interleaved_rope_forward_backward(heads, width, inverse):
+    """Shared KV and multi-head MLA rotate without overwriting saved tensors."""
+    from transformer_engine.plugin.core.manager import get_default_manager
+
+    torch.manual_seed(13)
+    rows = 11
+    x = torch.randn(rows, heads, width, device="npu", dtype=torch.bfloat16, requires_grad=True)
+    angle = torch.randn(rows, 1, width // 2, device=x.device)
+    c, s = (t.to(x.dtype) for t in (angle.cos(), angle.sin()))
+    tables = [torch.cat((t, t), -1).unsqueeze(1) for t in (c, s)]
+    original = x.detach().clone()
+    ref = original.clone().requires_grad_()
+    a, b = ref.float().unflatten(-1, (-1, 2)).unbind(-1)
+    sine = -s if inverse else s
+    expected = torch.stack((a * c - b * sine, b * c + a * sine), dim=-1).reshape_as(ref)
+    output = get_default_manager().call("mla_interleaved_rope", x, *tables, inverse=inverse)
+    dy = torch.randn_like(x)
+    original_dy = dy.clone()
+    (wanted,) = torch.autograd.grad(expected.to(x.dtype), ref, original_dy)
+    (actual,) = torch.autograd.grad(output, x, dy)
+    torch.testing.assert_close(output, expected.to(x.dtype), rtol=0, atol=0)
+    torch.testing.assert_close(actual, wanted, rtol=0, atol=0)
+    torch.testing.assert_close(x, original, rtol=0, atol=0)
+    torch.testing.assert_close(dy, original_dy, rtol=0, atol=0)
+
+
+@requires_npu
+@pytest.mark.parametrize("sparse", [False, True])
+@pytest.mark.parametrize("sink_level", [0.0, 32.0, 110.0])
+def test_packed_csa_teacher_mass_and_masked_gradients(sparse, sink_level):
+    from transformer_engine.plugin.core.manager import get_default_manager
+
+    manager = get_default_manager()
+
+    device = "npu"
+    iq = torch.ones(3, 1, 4, device=device, requires_grad=True)
+    ik = torch.tensor(
+        [[1.0, 0.0, 0.0, 0.0], [2.0, 0.0, 0.0, 0.0]], device=device, requires_grad=True
+    )
+    w = torch.ones(3, 1, device=device, requires_grad=True)
+    kv = torch.zeros(3, 4, device=device)
+    q = torch.zeros(3, 1, 4, device=device)
+    sink = torch.tensor([sink_level], device=device)
+    ids = torch.tensor([[0, 1, 2], [-1, -1, 2], [0, 1, 2]], device=device)
+    padding = torch.tensor([False, False, True], device=device)
+    keys = (
+        ids[:, :2]
+        if sparse
+        else (
+            torch.zeros(3, dtype=torch.int32, device=device),
+            torch.tensor([2, 0, 2], device=device),
+            2,
+        )
+    )
+    _, loss = manager.call(
+        "packed_csa_attention_with_loss",
+        q,
+        kv,
+        sink,
+        ids,
+        1.0,
+        iq,
+        ik,
+        w,
+        kv[:2],
+        keys,
+        1,
+        1.0,
+        padding,
+    )
+    expected = iq.sum() * 0 + ik.sum() * 0 + w.sum() * 0
+    if sink_level == 0 or (not sparse and sink_level == 32):
+        logits = (iq[0] @ ik.T) * w[0]
+        expected = expected - logits.log_softmax(-1).mean() - torch.log(iq.new_tensor(2.0))
+    torch.testing.assert_close(loss, expected, rtol=1e-5, atol=1e-6)
+    grad_scale = 1.0
+    if not sparse:
+        import math
+
+        mass = 2.0 / (3.0 + math.exp(sink_level))
+        grad_scale = mass / (mass + 1e-10)
+    for actual, wanted in zip(
+        torch.autograd.grad(loss, (iq, ik, w)),
+        torch.autograd.grad(expected * grad_scale, (iq, ik, w)),
+    ):
+        torch.testing.assert_close(actual, wanted, rtol=1e-5, atol=1e-6)
+
+
+@requires_npu
+def test_packed_csa_bf16_topk_near_tie():
+    from transformer_engine.plugin.core.manager import get_default_manager
+
+    manager = get_default_manager()
+
+    device = "npu"
+    q = torch.zeros(1, 2, 128, dtype=torch.bfloat16, device=device)
+    q[0, 0, 0] = q[0, 1, 1] = 1
+    k = torch.zeros(2, 128, dtype=q.dtype, device=device)
+    k[0, 0], k[1, 1] = 130 / 128, 129 / 128
+    w = q.new_tensor([[1.0, 129 / 128]])
+    scale = 128**-0.5
+    dots = (q[0].float() @ k.float().T).relu()
+    upstream = (dots * (w.float() * scale).to(w.dtype).float().T).sum(0)
+    late_scale = (dots * w.float().T).sum(0) * scale
+    assert upstream.argmax().item() == 0 and late_scale.argmax().item() == 1
+    topk = manager.call(
+        "packed_csa_indexer_topk",
+        q,
+        k,
+        w,
+        w.new_tensor([0], dtype=torch.int32),
+        w.new_tensor([2], dtype=torch.int32),
+        2,
+        1,
+        scale,
+    )
+    torch.testing.assert_close(topk.long().flatten(), upstream.argmax().reshape(1))
+    values = torch.tensor([[2.0], [8.0]], device=device, requires_grad=True)
+    query = torch.zeros(1, 1, 1, device=device)
+    sink = torch.zeros(1, device=device)
+    out = manager.call("packed_csa_attention", query, values, sink, topk, 1.0)
+    old = manager.call("packed_csa_attention", query, values, sink, late_scale.argmax().reshape(1, 1), 1.0)
+    torch.testing.assert_close(out, query.new_tensor([[1.0]]))
+    torch.testing.assert_close(old, query.new_tensor([[4.0]]))
+    torch.testing.assert_close(
+        torch.autograd.grad(out.sum(), values)[0], values.new_tensor([[0.5], [0.0]])
+    )
+    torch.testing.assert_close(
+        torch.autograd.grad(old.sum(), values)[0], values.new_tensor([[0.0], [0.5]])
+    )
+
+
+@requires_npu
+@pytest.mark.parametrize("sparse", [True, False])
+def test_packed_csa_student_log_probability_clipping(sparse):
+    import math
+    from transformer_engine.plugin.core.manager import get_default_manager
+
+    manager = get_default_manager()
+
+    device = "npu"
+    iq = torch.ones(1, 1, 4, device=device, requires_grad=True)
+    ik = torch.tensor([[0.25, 0.0, 0.0, 0.0], [110.25, 0.0, 0.0, 0.0]], device=device)
+    ids = torch.tensor([[0, 1]], device=device)
+    q = torch.zeros_like(iq)
+    kv = torch.zeros(2, 4, device=device)
+    weights = torch.ones(1, 1, device=device)
+    keys = ids if sparse else (ids[:, 0], ids[:, 1] + 1, 2)
+    _, loss = manager.call(
+        "packed_csa_attention_with_loss",
+        q,
+        kv,
+        q.new_zeros(1),
+        ids,
+        1.0,
+        iq,
+        ik,
+        weights,
+        kv,
+        keys,
+        0,
+        1.0,
+        None,
+    )
+    floor = -math.log(torch.finfo(torch.float32).tiny) if sparse else 110.0
+    torch.testing.assert_close(loss, loss.new_tensor(floor / 2 - math.log(2)))
+    (grad,) = torch.autograd.grad(loss, iq)
+    torch.testing.assert_close(grad, torch.zeros_like(iq), atol=1e-6, rtol=0)
+
+
+@requires_npu
+def test_packed_csa_missing_native_package(monkeypatch):
+    from transformer_engine.plugin.core.backends.vendor.npu import npu
+    from transformer_engine.plugin.core.manager import get_default_manager
+
+    monkeypatch.setattr(npu, "has_mla_ops", lambda: False)
+    q = torch.ones((1, 1, 4), device="npu")
+    kv = q[:, 0]
+    sink = q.new_zeros(1)
+    ids = torch.zeros((1, 1), dtype=torch.int32, device=q.device)
+    layout = (ids.new_tensor([[0, 1, 0, 1, 0, 0, 0]]), 1, 128, 0, None, None)
+    manager = get_default_manager()
+
+    monkeypatch.setenv("NVTE_NPU_NATIVE_PACKED_CSA", "0")
+    expected = manager.call("packed_csa_attention", q, kv, sink, ids, 1.0, document_layout=layout)
+    monkeypatch.setenv("NVTE_NPU_NATIVE_PACKED_CSA", "1")
+    with pytest.raises(RuntimeError, match="requires cann_ops_transformer"):
+        manager.call("packed_csa_attention", q, kv, sink, ids, 1.0, document_layout=layout)
+    torch.testing.assert_close(manager.call("packed_csa_attention", q, kv, sink, ids, 1.0), expected)
+    with pytest.raises(RuntimeError, match="requires cann_ops_transformer"):
+        npu.validate_packed_csa_backend(
+            q.device, has_indexer=False, use_loss=False, sparse_loss=False,
+            needs_grad=False, fused_rope=False,
+        )
+
+
+@requires_npu
+def test_native_packed_csa_sparse_loss_forward_backward(monkeypatch):
+    from unittest.mock import patch
+
+    from transformer_engine.plugin.core.backends.vendor.npu import npu
+    from transformer_engine.plugin.core.manager import get_default_manager
+
+    pytest.importorskip("cann_ops_transformer")
+    manager = get_default_manager()
+    rows, split, ratio, topk, window = 64, 31, 4, 512, 128
+    device = torch.device("npu")
+    pos = torch.arange(rows, device=device, dtype=torch.int32)
+    doc_start = torch.where(pos < split, 0, split)
+    cu = pos.new_tensor([0, split, rows])
+    first_keys, last_keys = split // ratio, (rows - split) // ratio
+    key_count = first_keys + last_keys
+    cu_k = pos.new_tensor([0, first_keys, key_count])
+    mapping = pos[:key_count].long()
+    segments = pos.new_tensor([
+        [0, split, 0, split, 0, first_keys, split % ratio],
+        [split, rows, split, rows, first_keys, key_count, (rows - split) % ratio],
+    ])
+    raw = pos[:, None] - torch.arange(window, device=device, dtype=pos.dtype)
+    raw = raw.masked_fill(raw < doc_start[:, None], -1)
+    torch.manual_seed(734)
+
+    def activation(*shape):
+        return torch.randn(shape, dtype=torch.bfloat16, device=device, requires_grad=True)
+
+    q, kv = activation(rows, 64, 512), activation(rows + key_count, 512)
+    sink = torch.randn(64, device=device, requires_grad=True)
+    iq = activation(rows, 64, 128)
+    ik = activation(key_count, 128)
+    weights = activation(rows, 64)
+    upstream = torch.randn_like(q).flatten(1)
+
+    def run():
+        visible = (pos - doc_start + 1) // ratio
+        indices = manager.call(
+            "packed_csa_indexer_topk", iq, ik, weights, doc_start // ratio,
+            visible, max(first_keys, last_keys), topk, 128**-0.5,
+            document_layout=(cu, cu_k, None, ratio),
+        )
+        assert ((indices == -1) | ((indices >= 0) & (indices < visible[:, None]))).all()
+        valid = indices >= 0
+        keys = (indices + doc_start[:, None] // ratio).masked_fill(~valid, -1)
+        ids = torch.cat(((keys + rows).masked_fill(~valid, -1), raw), dim=1)
+        output, loss = manager.call(
+            "packed_csa_attention_with_loss", q, kv, sink, ids, 512**-0.5, iq, ik,
+            weights, kv[rows:].detach(), keys, window, 128**-0.5, None,
+            document_layout=(segments, rows, window, ratio, mapping, indices),
+        )
+        grads = torch.autograd.grad(
+            (output, loss), (q, kv, sink, iq, ik, weights), (upstream, torch.ones_like(loss))
+        )
+        return (output, loss, *grads)
+
+    monkeypatch.setenv("NVTE_NPU_NATIVE_PACKED_CSA", "0")
+    reference = run()
+    monkeypatch.setenv("NVTE_NPU_NATIVE_PACKED_CSA", "1")
+    with (
+        patch.object(npu, "_packed_attention_reference", side_effect=AssertionError("CSA fell back")),
+        patch.object(manager, "call", wraps=manager.call) as calls,
+    ):
+        actual = run()
+    hit = {call.args[0] for call in calls.call_args_list}
+    assert {
+        "lightning_indexer_v2",
+        "sparse_flash_mla",
+        "sparse_flash_mla_grad",
+        "sparse_lightning_indexer_kl_loss_grad",
+    } <= hit
+    names = ("output", "KL", "dQ", "dKV", "dSink", "dIQ", "dIK", "dW")
+    for name, value, expected in zip(names, actual, reference):
+        error = (value.float() - expected.float()).norm()
+        assert error <= 0.02 * expected.float().norm() + 1e-6, name
+
+
+@requires_npu
+def test_batched_indexer_clips_cp_key_prefix(monkeypatch):
+    from unittest.mock import patch
+
+    from transformer_engine.plugin.core.manager import get_default_manager
+
+    pytest.importorskip("cann_ops_transformer")
+    manager = get_default_manager()
+    device = torch.device("npu")
+    cu_q = torch.tensor([0, 0, 6, 8, 17, 17], dtype=torch.int32, device=device)
+    cu_k = cu_q.new_tensor([0, 2, 5, 5, 11, 14])
+    offsets = cu_q.new_tensor([0, 5, 0, 0, 0])
+    starts = cu_q.new_tensor([2] * 6 + [5] * 11)
+    lengths = cu_q.new_tensor([1, 1, 2, 2, 2, 2, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2])
+    torch.manual_seed(531)
+    q = torch.randn(17, 8, 128, device=device, dtype=torch.bfloat16)
+    k = torch.randn(14, 128, device=device, dtype=q.dtype)
+    w = torch.randn(17, 8, device=device, dtype=q.dtype)
+
+    def run():
+        return manager.call(
+            "packed_csa_indexer_topk", q, k, w, starts, lengths, 6, 1, 128**-0.5,
+            document_layout=(cu_q, cu_k, offsets, 4),
+        )
+
+    monkeypatch.setenv("NVTE_NPU_NATIVE_PACKED_CSA", "0")
+    expected = run()
+    monkeypatch.setenv("NVTE_NPU_NATIVE_PACKED_CSA", "1")
+    with patch.object(manager, "call", wraps=manager.call) as calls:
+        actual = run()
+    names = [call.args[0] for call in calls.call_args_list]
+    assert names.count("lightning_indexer_v2_metadata") == names.count("lightning_indexer_v2") == 1
+    assert "lightning_indexer" not in names
+    torch.testing.assert_close(actual, expected)

@@ -10,13 +10,20 @@ by delegating to transformer_engine_npu (pip-installed from TransformerEngineNPU
 
 from __future__ import annotations
 
+from functools import lru_cache
+from importlib.util import find_spec
+from math import prod
 from typing import Any, List, Optional, Tuple, Union
+import math
 import os
 
 import torch
 import torch.distributed as dist
 from torch.autograd.function import once_differentiable
+from torch.utils.checkpoint import checkpoint
 
+from ....logger_manager import get_logger
+from ....manager import get_default_manager
 from ....ops import TEFLBackendBase, NVTE_Fused_Attn_Backend, DType
 from .flash_attention import NPUFlashAttention
 
@@ -218,8 +225,6 @@ def is_moe_available():
 
 def is_moe_fusion_available(group=None, device=None):
     """Probe locally first. All EP ranks must participate in the group probe."""
-    from ....manager import get_default_manager
-
     manager = get_default_manager()
     for name in ("moe_alltoallv_grouped_matmul", "moe_grouped_matmul_alltoallv"):
         try:
@@ -260,6 +265,33 @@ class NPUBackend(TEFLBackendBase):
         return 0
 
     # ===================== splits_to_offsets adaptation =====================
+
+    @staticmethod
+    def mla_interleaved_rope(x, cos, sin, *, inverse=False):
+        """Rotate adjacent channels of THD or SBHD input without modifying the input."""
+        if x.numel() == 0:
+            return x.clone()
+
+        rows, width = x.size(0), x.size(-1)
+        heads = prod(x.shape[1:-1])
+
+        def interleave(table):
+            return table.reshape(rows, 2, width // 2).transpose(1, 2).reshape(1, rows, 1, width)
+
+        cos, sin = interleave(cos), interleave(sin)
+        if inverse:
+            sin = -sin
+        rotary = x.reshape(1, rows, heads, width)
+        if heads < 1000 and width < 896 and x.dtype in (torch.float16, torch.bfloat16, torch.float32):
+            output = _get_torch_npu().npu_rotary_mul(
+                rotary.contiguous(), cos, sin, rotary_mode="interleave"
+            )
+        else:
+            values = rotary.to(torch.promote_types(rotary.dtype, torch.float32))
+            pairs = values.unflatten(-1, (-1, 2))
+            partner = torch.stack((-pairs[..., 1], pairs[..., 0]), dim=-1).flatten(-2)
+            output = (values * cos + partner * sin).to(x.dtype)
+        return output.reshape_as(x)
 
     def splits_to_offsets(
         self,
@@ -310,6 +342,26 @@ class NPUBackend(TEFLBackendBase):
         )
 
     # ===================== Attention =====================
+
+    @staticmethod
+    def hadamard_transform(x: torch.Tensor, scale: float) -> torch.Tensor:
+        """Zero-pad the last axis, rotate in FP32, then trim to the original shape."""
+        if x.numel() == 0:
+            return x.clone()
+        width = x.size(-1)
+        padded_width = 1 << (width - 1).bit_length()
+        rows_per_chunk = max(1, (8 * 1024 * 1024) // padded_width)
+        outputs = []
+        for rows in x.reshape(-1, width).split(rows_per_chunk):
+            values = torch.nn.functional.pad(rows.float(), (0, padded_width - width))
+            stride = 1
+            while stride < padded_width:
+                left, right = values.reshape(rows.size(0), -1, 2, stride).unbind(dim=2)
+                values = torch.stack((left + right, left - right), dim=2)
+                stride *= 2
+            rotated = values.reshape(rows.size(0), padded_width)[:, :width]
+            outputs.append((rotated * scale).to(x.dtype))
+        return torch.cat(outputs).reshape_as(x)
 
     def get_attention_backend(self, attention_params=None):
         """Return NPU attention backend selection as a 6-tuple.
@@ -2110,3 +2162,625 @@ class NPUBackend(TEFLBackendBase):
         if allocate_output:
             D.rowwise_data = destination_2d.reshape(-1)
         return D
+
+
+def _tiles(rows, width, channels):
+    step = max(1, (32 << 20) // (4 * max(1, width) * max(1, channels)))
+    for start in range(0, rows, step):
+        yield slice(start, min(rows, start + step))
+
+
+def _checkpoint(fn, *args):
+    if torch.is_grad_enabled() and any(t.requires_grad for t in args if torch.is_tensor(t)):
+        return checkpoint(fn, *args, use_reentrant=False, preserve_rng_state=False)
+    return fn(*args)
+
+
+def _gather(keys, indices):
+    return keys.index_select(0, indices.clamp_min(0).long().flatten()).reshape(
+        *indices.shape, keys.shape[-1]
+    )
+
+
+def _index_scores(q, keys, weights, scale):
+    dots = torch.bmm(q.float(), keys.transpose(1, 2)).relu()
+    return (dots * weights.reshape(q.shape[0], -1, 1).float()).sum(1) * scale
+
+
+def _doc_indices(starts, lengths, width, capacity):
+    columns = torch.arange(width, device=starts.device)
+    indices = starts[:, None] + columns
+    return indices.masked_fill((columns >= lengths[:, None]) | (indices >= capacity), -1)
+
+
+@torch.no_grad()
+def packed_csa_indexer_topk(q, k, weights, starts, lengths, max_keys, topk, scale, *, document_layout=None):
+    """Select document-relative compressed key indices with the supplied causal lengths."""
+    if _native_enabled(q.device, document_layout):
+        result = _native_packed_csa_indexer(q, k, weights, topk, scale, document_layout)
+        if result is not None:
+            return result.masked_fill((result < 0) | (result >= lengths[:, None]), -1)
+    width = min(max_keys, k.shape[0])
+    result = torch.full((q.shape[0], topk), -1, device=q.device, dtype=torch.int32)
+    if width:
+        keys = k.float()
+        scaled_weights = (weights.float() * scale).to(weights.dtype)
+        for rows in _tiles(q.shape[0], width, max(k.shape[-1], q.shape[1])):
+            indices = _doc_indices(starts[rows], lengths[rows], width, k.shape[0])
+            scores = _index_scores(q[rows], _gather(keys, indices), scaled_weights[rows], 1.0)
+            values, selected = scores.masked_fill(indices < 0, -torch.inf).topk(min(topk, width))
+            result[rows, : selected.shape[1]] = selected.masked_fill(~values.isfinite(), -1).int()
+    return result
+
+
+def _packed_attention_reference(q, kv, sink, indices, scale):
+    selected = _gather(kv, indices)
+    scores = torch.bmm(q.float(), selected.transpose(1, 2)) * scale
+    scores = scores.masked_fill(indices[:, None, :] < 0, -torch.inf)
+    logits = torch.cat((scores, sink.float().view(1, -1, 1).expand(*scores.shape[:2], 1)), dim=-1)
+    probs = torch.softmax(logits, dim=-1)[..., :-1]
+    return torch.bmm(probs, selected).to(q.dtype).flatten(1), logits
+
+
+def packed_csa_attention(q, kv, sink, indices, scale, *, document_layout=None):
+    """Return packed outputs, retaining gradients for shared KV and the sink."""
+    if _native_enabled(q.device, document_layout):
+        result = _native_packed_csa_attention(q, kv, sink, scale, document_layout)
+        if result is not None:
+            return result[0]
+    kv = kv.float()
+
+    def output(q_part, kv, sink, ids):
+        return _packed_attention_reference(q_part, kv, sink, ids, scale)[0]
+
+    return torch.cat(
+        [
+            _checkpoint(output, q[rows], kv, sink, indices[rows])
+            for rows in _tiles(q.shape[0], indices.shape[1], max(kv.shape[-1], q.shape[1]))
+        ]
+    )
+
+
+def packed_csa_attention_with_loss(
+    q,
+    kv,
+    sink,
+    indices,
+    scale,
+    iq,
+    ik,
+    weights,
+    compressed_kv,
+    loss_keys,
+    window,
+    index_scale,
+    padding,
+    *,
+    document_layout=None,
+):
+    """Return packed outputs and the sum of KL divergences on valid query rows."""
+    if _native_enabled(q.device, document_layout):
+        result = _native_packed_csa_attention(
+            q, kv, sink, scale, document_layout, (iq, ik, weights, index_scale)
+        )
+        if result is not None:
+            return result
+    sparse = torch.is_tensor(loss_keys)
+    width = loss_keys.shape[-1] if sparse else min(loss_keys[2], ik.shape[0])
+    kv, ik, compressed_kv = kv.float(), ik.float(), compressed_kv.float()
+    if sparse:
+        weights = (weights.float() * index_scale).to(weights.dtype)
+        index_scale = 1.0
+
+    def forward_chunk(q, kv, sink, ids, iq, ik, weights, compressed_kv, locations, lengths, padded):
+        keys = locations if sparse else _doc_indices(locations, lengths, width, ik.shape[0])
+        if padded is not None:
+            keys = keys.masked_fill(padded[:, None], -1)
+        out, logits = _packed_attention_reference(q, kv, sink, ids, scale)
+        valid = keys >= 0
+        if not width:
+            return out, (iq.sum() + ik.sum() + weights.sum()) * 0.0
+        with torch.no_grad():
+            if sparse:
+                mass = logits.softmax(-1)[..., :width].sum(1)
+            else:
+                teacher = torch.bmm(q.float(), _gather(compressed_kv, keys).transpose(1, 2)) * scale
+                teacher = teacher.masked_fill(~valid[:, None, :], -torch.inf)
+                full = torch.cat((teacher, logits[..., -(window + 1) :]), dim=-1)
+                mass = full.softmax(-1)[..., :width].sum(1)
+            mass = mass.masked_fill(~valid, 0)
+            total = mass.sum(-1, keepdim=True)
+            row_valid = total > (1e-10 if sparse else torch.finfo(mass.dtype).tiny)
+            target = mass / torch.where(row_valid, total, 1.0)
+        score = _index_scores(iq, _gather(ik, keys), weights, index_scale)
+        score = score.masked_fill(~valid, -torch.inf)
+        row_valid = row_valid & score.amax(-1, keepdim=True).isfinite()
+        score = torch.where(row_valid, score, 0.0)
+        target = torch.where(row_valid, target, 0.0)
+        log_probs = score.log_softmax(-1).masked_fill(~valid, 0.0)
+        tiny = torch.finfo(target.dtype).tiny
+        forward_log_probs = log_probs.clamp_min(math.log(tiny)) if sparse else log_probs
+        loss = (target * (target.clamp_min(tiny).log() - forward_log_probs)).sum()
+
+        grad_target = target if sparse else mass / (total + 1e-10)
+        grad_target = torch.where(row_valid & valid, grad_target.clamp_min(math.exp(-100)), 0.0)
+        surrogate = -(grad_target * log_probs.clamp_min(-100.0)).sum()
+        return out, loss.detach() + (surrogate - surrogate.detach())
+
+    outputs, losses = [], []
+    for rows in _tiles(
+        q.shape[0],
+        max(width, indices.shape[1]),
+        max(q.shape[1], kv.shape[-1], iq.shape[1], ik.shape[-1]),
+    ):
+        out, loss = _checkpoint(
+            forward_chunk,
+            q[rows],
+            kv,
+            sink,
+            indices[rows],
+            iq[rows],
+            ik,
+            weights[rows],
+            compressed_kv,
+            loss_keys[rows] if sparse else loss_keys[0][rows],
+            None if sparse else loss_keys[1][rows],
+            None if padding is None else padding[rows],
+        )
+        outputs.append(out)
+        losses.append(loss)
+    return torch.cat(outputs), torch.stack(losses).sum()
+
+
+def native_packed_csa_enabled():
+    return os.getenv("NVTE_NPU_NATIVE_PACKED_CSA") == "1"
+
+
+def validate_packed_csa_backend(device, *, has_indexer, use_loss, sparse_loss, needs_grad, fused_rope):
+    _validate_packed_csa_ops(
+        get_default_manager(), device, native_packed_csa_enabled(),
+        has_indexer, use_loss, sparse_loss, needs_grad, fused_rope,
+    )
+
+
+@lru_cache(maxsize=64)
+def _validate_packed_csa_ops(
+    manager, device, native, has_indexer, use_loss, sparse_loss, needs_grad, fused_rope,
+):
+    ops = ["packed_csa_attention_with_loss" if use_loss else "packed_csa_attention"]
+    if has_indexer:
+        ops.extend(("packed_csa_indexer_topk", "hadamard_transform"))
+    if fused_rope:
+        ops.append("mla_interleaved_rope")
+    if native:
+        if not has_mla_ops():
+            raise RuntimeError("NVTE_NPU_NATIVE_PACKED_CSA=1 requires cann_ops_transformer.")
+        import cann_ops_transformer
+
+        native_ops = []
+        if has_indexer:
+            for symbol in ("lightning_indexer_metadata", "lightning_indexer"):
+                if not callable(getattr(cann_ops_transformer, symbol, None)):
+                    raise RuntimeError(f"NVTE_NPU_NATIVE_PACKED_CSA=1 requires cann_ops_transformer.{symbol}.")
+            ops.extend(("lightning_indexer_v2_metadata", "lightning_indexer_v2"))
+        if not use_loss or sparse_loss:
+            native_ops.extend(("sparse_flash_mla_metadata", "sparse_flash_mla"))
+            if needs_grad:
+                native_ops.append("sparse_flash_mla_grad")
+                if _needs_mla_grad_metadata(device):
+                    native_ops.append("sparse_flash_mla_grad_metadata")
+            if sparse_loss:
+                native_ops.extend((
+                    "sparse_lightning_indexer_kl_loss_grad_metadata",
+                    "sparse_lightning_indexer_kl_loss_grad",
+                ))
+        for name in native_ops:
+            if not callable(getattr(cann_ops_transformer, name, None)):
+                raise RuntimeError(f"NVTE_NPU_NATIVE_PACKED_CSA=1 requires cann_ops_transformer.{name}.")
+        ops.extend(native_ops)
+    for name in ops:
+        manager.resolve(name)
+
+
+@lru_cache(maxsize=None)
+def _needs_mla_grad_metadata(device):
+    return "Ascend950" in torch.npu.get_device_name(device)
+
+
+def _native_enabled(device, layout):
+    if device.type != "npu" or layout is None or not native_packed_csa_enabled():
+        return False
+    if not has_mla_ops():
+        raise RuntimeError("NVTE_NPU_NATIVE_PACKED_CSA=1 requires cann_ops_transformer.")
+    return True
+
+
+def _native_packed_csa_indexer(q, k, weights, topk, scale, layout):
+    cu_q, cu_k, offsets, ratio = layout
+    if (
+        torch.npu.is_current_stream_capturing()
+        or q.dtype not in (torch.bfloat16, torch.float16)
+        or q.shape[-1] != 128
+        or q.shape[1] > 64
+        or weights.dtype not in (q.dtype, torch.float32)
+        or k.dtype != q.dtype
+        or not (1 <= topk <= 2048 or topk in (3072, 4096, 5120, 6144, 7168, 8192))
+    ):
+        return None
+    if offsets is None:
+        offsets = torch.zeros_like(cu_q[:-1])
+    spans = torch.stack((cu_q[:-1], cu_q[1:], cu_k[:-1], cu_k[1:], offsets)).T.tolist()
+    if any(
+        (offset + qe - qs) // ratio > ke - ks
+        for qs, qe, ks, ke, offset in spans if qe > qs and ke > ks
+    ):
+        return None
+    scaled = (weights.float() * scale).to(weights.dtype)
+    if 1 <= ratio <= 128:
+        return _batched_packed_indexer(q, k, scaled, topk, ratio, spans)
+    out = torch.full((q.size(0), topk), -1, dtype=torch.int32, device=q.device)
+    manager = get_default_manager()
+    for qs, qe, ks, ke, offset in spans:
+        if qs == qe or ks == ke:
+            continue
+        first = max(0, ratio - offset - 1)
+        for start in range(first, min(qe - qs, first + ratio)):
+            last = start + (qe - qs - 1 - start) // ratio * ratio
+            end = ks + (offset + last + 1) // ratio
+            rows = slice(qs + start, qe, ratio)
+            selected, _ = manager.call(
+                "lightning_indexer",
+                q[rows].contiguous()[None],
+                k[ks:end].contiguous()[None, :, None],
+                scaled[rows].reshape(1, -1, q.size(1)).contiguous(),
+                sparse_count=topk,
+                sparse_mode=3,
+            )
+            out[rows] = selected[0, :, 0]
+    return out
+
+
+def _packed_indexer_rows(spans, device):
+    if all(left[1] == right[0] for left, right in zip(spans, spans[1:])):
+        return slice(spans[0][0], spans[-1][1])
+    return torch.tensor([i for start, end in spans for i in range(start, end)], device=device)
+
+
+def _batched_packed_indexer(q, k, weights, topk, ratio, spans):
+    """Run right-aligned compressed causal top-k on all active documents in this CP shard."""
+    q_spans, k_spans, residuals = [], [], []
+    for qs, qe, ks, ke, offset in spans:
+        count, residual = divmod(offset + qe - qs, ratio)
+        if qe > qs and ke > ks and count:
+            q_spans.append((qs, qe))
+            k_spans.append((ks, ks + count))
+            residuals.append(residual)
+    if not q_spans:
+        return q.new_full((q.size(0), topk), -1, dtype=torch.int32)
+
+    q_rows = _packed_indexer_rows(q_spans, q.device)
+    k_rows = _packed_indexer_rows(k_spans, k.device)
+    options = dict(
+        cu_seqlens_q=_prefix(q_spans, q.device),
+        cu_seqlens_k=_prefix(k_spans, k.device),
+        layout_q="TND",
+        layout_k="TND",
+        mask_mode=3,
+        cmp_ratio=ratio,
+    )
+    if ratio > 1:
+        options["cmp_residual_k"] = torch.tensor(residuals, dtype=torch.int32, device=q.device)
+    manager = get_default_manager()
+    metadata = manager.call(
+        "lightning_indexer_v2_metadata", q.size(1), 1, q.size(2), topk,
+        batch_size=len(q_spans), max_seqlen_q=max(b - a for a, b in q_spans),
+        max_seqlen_k=max(b - a for a, b in k_spans), **options,
+    )
+    selected, _ = manager.call(
+        "lightning_indexer_v2", q[q_rows].contiguous(), k[k_rows, None].contiguous(),
+        weights[q_rows].reshape(-1, q.size(1)).float().contiguous(), topk,
+        metadata=metadata, **options,
+    )
+    selected = selected[:, 0]
+    if selected.size(0) == q.size(0):
+        return selected
+    out = q.new_full((q.size(0), topk), -1, dtype=torch.int32)
+    out[q_rows] = selected
+    return out
+
+
+def lightning_indexer_v2_metadata(*args, **kwargs):
+    import cann_ops_transformer
+
+    return cann_ops_transformer.lightning_indexer_metadata(*args, **kwargs)
+
+
+def lightning_indexer_v2(*args, **kwargs):
+    import cann_ops_transformer
+
+    return cann_ops_transformer.lightning_indexer(*args, **kwargs)
+
+
+@lru_cache(None)
+def has_mla_ops():
+    return find_spec("cann_ops_transformer") is not None
+
+
+def sparse_flash_mla_metadata(*args, **kwargs):
+    import cann_ops_transformer
+
+    return cann_ops_transformer.sparse_flash_mla_metadata(*args, **kwargs)
+
+
+def sparse_flash_mla(*args, **kwargs):
+    import cann_ops_transformer
+
+    return cann_ops_transformer.sparse_flash_mla(*args, **kwargs)
+
+
+def sparse_flash_mla_grad_metadata(*args, **kwargs):
+    import cann_ops_transformer
+
+    return cann_ops_transformer.sparse_flash_mla_grad_metadata(*args, **kwargs)
+
+
+def sparse_flash_mla_grad(*args, **kwargs):
+    import cann_ops_transformer
+
+    return cann_ops_transformer.sparse_flash_mla_grad(*args, **kwargs)
+
+
+def sparse_lightning_indexer_kl_loss_grad_metadata(*args, **kwargs):
+    import cann_ops_transformer
+
+    return cann_ops_transformer.sparse_lightning_indexer_kl_loss_grad_metadata(*args, **kwargs)
+
+
+def sparse_lightning_indexer_kl_loss_grad(*args, **kwargs):
+    import cann_ops_transformer
+
+    return cann_ops_transformer.sparse_lightning_indexer_kl_loss_grad(*args, **kwargs)
+
+
+class _PackedCSAAttention(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, q, raw, compressed, sink, ids, options, lengths, scale, teacher):
+        manager = get_default_manager()
+
+        inputs = dict(
+            ori_kv=raw,
+            cmp_kv=compressed,
+            cmp_sparse_indices=ids,
+            sinks=sink,
+            softmax_scale=scale,
+            **options,
+        )
+        meta = manager.call(
+            "sparse_flash_mla_metadata", q.size(1), 1, q.size(2), **lengths, **options
+        )
+        out, lse = manager.call(
+            "sparse_flash_mla", q, metadata=meta, return_softmax_lse=True, **inputs
+        )
+        grad_metadata = None
+        if teacher and _needs_mla_grad_metadata(q.device):
+            grad_metadata = manager.call(
+                "sparse_flash_mla_grad_metadata", q.size(1), 1, q.size(2), **lengths, **options
+            )
+        mass = None
+        if teacher:
+            *_, mass = manager.call(
+                "sparse_flash_mla_grad", q, torch.zeros_like(q), out, lse, metadata=grad_metadata, **inputs
+            )
+            ctx.mark_non_differentiable(mass)
+        ctx.save_for_backward(q, raw, compressed, sink, ids, out, lse, grad_metadata)
+        ctx.lengths = lengths
+        ctx.options = options
+        ctx.scale = scale
+        return out, mass
+
+    @staticmethod
+    def backward(ctx, dout, _):
+        manager = get_default_manager()
+
+        q, raw, compressed, sink, ids, out, lse, grad_metadata = ctx.saved_tensors
+        if grad_metadata is None and _needs_mla_grad_metadata(q.device):
+            grad_metadata = manager.call(
+                "sparse_flash_mla_grad_metadata", q.size(1), 1, q.size(2), **ctx.lengths, **ctx.options
+            )
+        dq, dk, dc, ds, *_ = manager.call(
+            "sparse_flash_mla_grad",
+            q,
+            dout.contiguous(),
+            out,
+            lse,
+            ori_kv=raw,
+            cmp_kv=compressed,
+            cmp_sparse_indices=ids,
+            sinks=sink,
+            softmax_scale=ctx.scale,
+            metadata=grad_metadata,
+            **ctx.options,
+        )
+        return dq, dk, dc if compressed is not None else None, ds, None, None, None, None, None
+
+
+class _PackedCSAIndexerLoss(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, iq, ik, scaled, ids, mass, options, lengths, heads):
+        manager = get_default_manager()
+
+        sums = mass.sum(-1, keepdim=True)
+        active = sums * heads > 1e-10
+        target = torch.where(active, mass / torch.where(active, sums, 1.0), 0.0)
+        meta = manager.call(
+            "sparse_lightning_indexer_kl_loss_grad_metadata",
+            iq.size(1),
+            1,
+            iq.size(-1),
+            **options,
+            **lengths,
+        )
+        dq, dk, dw, prob = manager.call(
+            "sparse_lightning_indexer_kl_loss_grad",
+            iq,
+            ik,
+            scaled,
+            ids,
+            target,
+            metadata=meta,
+            **options,
+        )
+        tiny = torch.finfo(target.dtype).tiny
+        loss = (target * (target.clamp_min(tiny).log() - prob.clamp_min(tiny).log())).sum()
+        unsafe = ((ids >= 0) & active & (prob < tiny)).any()
+        ctx.mark_non_differentiable(unsafe)
+        ctx.save_for_backward(dq, dk, dw)
+        return loss, unsafe
+
+    @staticmethod
+    def backward(ctx, dloss, _):
+        dq, dk, dw = ctx.saved_tensors
+        return dq * dloss, dk * dloss, dw * dloss, None, None, None, None, None
+
+
+def _rows(spans, device):
+    return torch.cat([torch.arange(start, end, device=device) for start, end in spans])
+
+
+def _row_selection(spans, device):
+    if len(spans) == 1:
+        return slice(*spans[0])
+    return _rows(spans, device)
+
+
+def _prefix(spans, device):
+    sizes = [end - start for start, end in spans]
+    return torch.tensor([0, *sizes], device=device, dtype=torch.int32).cumsum(0, dtype=torch.int32)
+
+
+def _native_packed_csa_attention(q, kv, sink, scale, layout, indexer_inputs=None):
+    segments, compressed_base, window, ratio, mapping, topk = layout
+    if (
+        torch.npu.is_current_stream_capturing()
+        or q.dtype not in (torch.bfloat16, torch.float16)
+        or kv.dtype != q.dtype
+        or sink.dtype != torch.float32
+        or q.size(-1) != 512
+        or q.size(1) not in (1, 2, 4, 8, 16, 32, 64, 128)
+        or window != 128
+        or ratio not in (0, 1, 4, 128)
+        or (ratio == 4 and (topk is None or topk.size(-1) not in (512, 1024)))
+        or (ratio == 128 and topk is not None)
+    ):
+        return None
+    if indexer_inputs is not None:
+        iq, ik, weights, index_scale = indexer_inputs
+        if (
+            ratio != 4
+            or iq.dtype not in (torch.bfloat16, torch.float16)
+            or ik.dtype != iq.dtype
+            or iq.size(1) not in (8, 16, 32, 64)
+            or iq.size(-1) != 128
+        ):
+            return None
+    groups = {False: [], True: []}
+    for qs, qe, ks, ke, cs, ce, residual in segments.tolist():
+        if qs == qe:
+            continue
+        if ks < 0 or (indexer_inputs is not None and ce > cs and qe - qs > 8192):
+            return None
+        groups[ce > cs].append(((qs, qe), (ks, ke), (cs, ce), residual))
+    if not any(groups.values()) or any(len(group) > 256 for group in groups.values()):
+        return None
+
+    device = q.device
+    output = None
+    loss = None
+    if indexer_inputs is not None:
+        loss = sum(t.flatten()[:0].sum(dtype=torch.float32) for t in (iq, ik, weights))
+    for has_cmp, docs in groups.items():
+        if not docs:
+            continue
+        qr, kr, cr, residual = zip(*docs)
+        rows = _row_selection(qr, device)
+        qc, raw_cu = _prefix(qr, device), _prefix(kr, device)
+        query = q[rows].contiguous()
+        raw = kv[_row_selection(kr, device)][:, None].contiguous()
+        opts = dict(
+            cu_seqlens_q=qc,
+            cu_seqlens_ori_kv=raw_cu,
+            cmp_ratio=ratio if has_cmp else 1,
+            ori_mask_mode=4,
+            cmp_mask_mode=3,
+            ori_win_left=window - 1,
+            ori_win_right=0,
+            layout_q="TND",
+            layout_kv="TND",
+        )
+        lengths = dict(
+            batch_size=len(docs),
+            max_seqlen_q=max(b - a for a, b in qr),
+            max_seqlen_ori_kv=max(b - a for a, b in kr),
+            has_ori_kv=True,
+            has_cmp_kv=has_cmp,
+            cmp_topk=topk.size(-1) if has_cmp and topk is not None else 0,
+        )
+        compressed = ids = None
+        if has_cmp:
+            idx = mapping[_row_selection(cr, device)].long()
+            compressed = kv.index_select(0, idx + compressed_base)[:, None]
+            cmp_cu = _prefix(cr, device)
+            rem = torch.tensor(residual, device=device, dtype=torch.int32)
+            opts.update(cu_seqlens_cmp_kv=cmp_cu, cmp_residual_kv=rem)
+            lengths["max_seqlen_cmp_kv"] = max(b - a for a, b in cr)
+            if topk is not None:
+                ids = topk[rows][:, None].int().contiguous()
+        teacher = has_cmp and indexer_inputs is not None
+        out, mass = _PackedCSAAttention.apply(
+            query, raw, compressed, sink, ids, opts, lengths, scale, teacher
+        )
+        if (
+            qr[0][0] == 0
+            and qr[-1][1] == q.size(0)
+            and all(left[1] == right[0] for left, right in zip(qr, qr[1:]))
+        ):
+            output = out
+        else:
+            if output is None:
+                output = q.new_zeros(q.shape)
+            output = output.index_copy(0, _rows(qr, device), out)
+        if teacher:
+            scaled = (weights[rows].float() * index_scale).to(weights.dtype).float()
+            kl_opts = dict(
+                cu_seqlens_q=qc,
+                cu_seqlens_k=cmp_cu,
+                cmp_residual_k=rem,
+                layout_q="TND",
+                layout_k="TND",
+                mask_mode=3,
+                cmp_ratio=ratio,
+            )
+            kl_lengths = dict(
+                batch_size=len(docs),
+                max_seqlen_q=lengths["max_seqlen_q"],
+                max_seqlen_k=lengths["max_seqlen_cmp_kv"],
+                topk=ids.size(-1),
+            )
+            value, unsafe = _PackedCSAIndexerLoss.apply(
+                iq[rows].contiguous(),
+                ik.index_select(0, idx)[:, None],
+                scaled,
+                ids,
+                mass,
+                kl_opts,
+                kl_lengths,
+                q.size(1),
+            )
+            if unsafe.item():
+                get_logger().warning_once(
+                    "Packed CSA recomputes attention and KL with the reference path to preserve "
+                    "clipped gradients after student probability underflow."
+                )
+                return None
+            loss = loss + value
+    return output.flatten(1), loss

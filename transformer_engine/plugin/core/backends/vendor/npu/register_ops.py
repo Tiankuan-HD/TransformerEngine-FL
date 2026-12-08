@@ -34,6 +34,7 @@ def register_builtins(registry) -> None:
     Args:
         registry: Registry to register into
     """
+    from . import npu
     from .npu import NPUBackend, is_moe_available, supports_moe_group
 
     backend = NPUBackend()
@@ -49,6 +50,15 @@ def register_builtins(registry) -> None:
         return wrapped
 
     impls = [
+        OpImpl(
+            op_name="hadamard_transform",
+            impl_id="vendor.npu",
+            kind=BackendImplKind.VENDOR,
+            fn=_bind_is_available(backend.hadamard_transform, is_avail),
+            vendor="NPU",
+            priority=100,
+            allow_fallback=False,
+        ),
         # FlashAttention class getter
         OpImpl(
             op_name="get_flash_attention_class",
@@ -57,6 +67,33 @@ def register_builtins(registry) -> None:
             fn=_bind_is_available(backend.get_flash_attention_class, is_avail),
             vendor="NPU",
             priority=100,
+        ),
+        OpImpl(
+            op_name="packed_csa_attention",
+            impl_id="vendor.npu",
+            kind=BackendImplKind.VENDOR,
+            fn=_bind_is_available(npu.packed_csa_attention, is_avail),
+            vendor="NPU",
+            priority=100,
+            allow_fallback=False,
+        ),
+        OpImpl(
+            op_name="packed_csa_indexer_topk",
+            impl_id="vendor.npu",
+            kind=BackendImplKind.VENDOR,
+            fn=_bind_is_available(npu.packed_csa_indexer_topk, is_avail),
+            vendor="NPU",
+            priority=100,
+            allow_fallback=False,
+        ),
+        OpImpl(
+            op_name="packed_csa_attention_with_loss",
+            impl_id="vendor.npu",
+            kind=BackendImplKind.VENDOR,
+            fn=_bind_is_available(npu.packed_csa_attention_with_loss, is_avail),
+            vendor="NPU",
+            priority=100,
+            allow_fallback=False,
         ),
         # LayerNorm forward
         OpImpl(
@@ -75,6 +112,15 @@ def register_builtins(registry) -> None:
             fn=_bind_is_available(backend.layernorm_bwd, is_avail),
             vendor="NPU",
             priority=100,
+        ),
+        OpImpl(
+            op_name="mla_interleaved_rope",
+            impl_id="vendor.npu",
+            kind=BackendImplKind.VENDOR,
+            fn=_bind_is_available(backend.mla_interleaved_rope, is_avail),
+            vendor="NPU",
+            priority=100,
+            allow_fallback=False,
         ),
         # RMSNorm forward
         OpImpl(
@@ -272,6 +318,99 @@ def register_builtins(registry) -> None:
             priority=100,
         ),
     ]
+
+    import torch_npu
+
+    if hasattr(torch_npu, "npu_lightning_indexer"):
+        impls.append(
+            OpImpl(
+                op_name="lightning_indexer",
+                impl_id="vendor.npu",
+                kind=BackendImplKind.VENDOR,
+                fn=_bind_is_available(torch_npu.npu_lightning_indexer, is_avail),
+                vendor="NPU",
+                priority=100,
+                allow_fallback=False,
+            )
+        )
+
+    if npu.has_mla_ops():
+        impls.extend(
+            [
+                OpImpl(
+                    op_name="lightning_indexer_v2_metadata",
+                    impl_id="vendor.npu",
+                    kind=BackendImplKind.VENDOR,
+                    fn=_bind_is_available(npu.lightning_indexer_v2_metadata, is_avail),
+                    vendor="NPU",
+                    priority=100,
+                    allow_fallback=False,
+                ),
+                OpImpl(
+                    op_name="lightning_indexer_v2",
+                    impl_id="vendor.npu",
+                    kind=BackendImplKind.VENDOR,
+                    fn=_bind_is_available(npu.lightning_indexer_v2, is_avail),
+                    vendor="NPU",
+                    priority=100,
+                    allow_fallback=False,
+                ),
+                OpImpl(
+                    op_name="sparse_flash_mla_metadata",
+                    impl_id="vendor.npu",
+                    kind=BackendImplKind.VENDOR,
+                    fn=_bind_is_available(npu.sparse_flash_mla_metadata, is_avail),
+                    vendor="NPU",
+                    priority=100,
+                    allow_fallback=False,
+                ),
+                OpImpl(
+                    op_name="sparse_flash_mla",
+                    impl_id="vendor.npu",
+                    kind=BackendImplKind.VENDOR,
+                    fn=_bind_is_available(npu.sparse_flash_mla, is_avail),
+                    vendor="NPU",
+                    priority=100,
+                    allow_fallback=False,
+                ),
+                OpImpl(
+                    op_name="sparse_flash_mla_grad_metadata",
+                    impl_id="vendor.npu",
+                    kind=BackendImplKind.VENDOR,
+                    fn=_bind_is_available(npu.sparse_flash_mla_grad_metadata, is_avail),
+                    vendor="NPU",
+                    priority=100,
+                    allow_fallback=False,
+                ),
+                OpImpl(
+                    op_name="sparse_flash_mla_grad",
+                    impl_id="vendor.npu",
+                    kind=BackendImplKind.VENDOR,
+                    fn=_bind_is_available(npu.sparse_flash_mla_grad, is_avail),
+                    vendor="NPU",
+                    priority=100,
+                    allow_fallback=False,
+                ),
+                OpImpl(
+                    op_name="sparse_lightning_indexer_kl_loss_grad_metadata",
+                    impl_id="vendor.npu",
+                    kind=BackendImplKind.VENDOR,
+                    fn=_bind_is_available(npu.sparse_lightning_indexer_kl_loss_grad_metadata, is_avail),
+                    vendor="NPU",
+                    priority=100,
+                    allow_fallback=False,
+                ),
+                OpImpl(
+                    op_name="sparse_lightning_indexer_kl_loss_grad",
+                    impl_id="vendor.npu",
+                    kind=BackendImplKind.VENDOR,
+                    fn=_bind_is_available(npu.sparse_lightning_indexer_kl_loss_grad, is_avail),
+                    vendor="NPU",
+                    priority=100,
+                    allow_fallback=False,
+                ),
+            ]
+        )
 
     impls.extend(_triton_permutation_impls(is_avail))
 
