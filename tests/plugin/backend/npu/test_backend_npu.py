@@ -1484,12 +1484,12 @@ def test_packed_csa_missing_native_package(monkeypatch):
 
 @requires_npu
 def test_native_packed_csa_sparse_loss_forward_backward(monkeypatch):
-    from unittest.mock import patch
+    from unittest.mock import Mock, patch
 
     from transformer_engine.plugin.core.backends.vendor.npu import npu
     from transformer_engine.plugin.core.manager import get_default_manager
 
-    pytest.importorskip("cann_ops_transformer")
+    cann_ops = pytest.importorskip("cann_ops_transformer")
     manager = get_default_manager()
     rows, split, ratio, topk, window = 64, 31, 4, 512, 128
     device = torch.device("npu")
@@ -1542,18 +1542,23 @@ def test_native_packed_csa_sparse_loss_forward_backward(monkeypatch):
     monkeypatch.setenv("NVTE_NPU_NATIVE_PACKED_CSA", "0")
     reference = run()
     monkeypatch.setenv("NVTE_NPU_NATIVE_PACKED_CSA", "1")
-    with (
-        patch.object(npu, "_packed_attention_reference", side_effect=AssertionError("CSA fell back")),
-        patch.object(manager, "call", wraps=manager.call) as calls,
-    ):
-        actual = run()
-    hit = {call.args[0] for call in calls.call_args_list}
-    assert {
-        "lightning_indexer_v2",
+    npu.validate_packed_csa_backend(
+        device, has_indexer=True, use_loss=True, sparse_loss=True, needs_grad=True, fused_rope=False
+    )
+    kernels = (
+        "lightning_indexer",
         "sparse_flash_mla",
         "sparse_flash_mla_grad",
         "sparse_lightning_indexer_kl_loss_grad",
-    } <= hit
+    )
+    for name in kernels:
+        monkeypatch.setattr(cann_ops, name, Mock(name=name, wraps=getattr(cann_ops, name)))
+    with patch.object(
+        npu, "_packed_attention_reference", side_effect=AssertionError("CSA fell back")
+    ):
+        actual = run()
+    for name in kernels:
+        getattr(cann_ops, name).assert_called()
     names = ("output", "KL", "dQ", "dKV", "dSink", "dIQ", "dIK", "dW")
     for name, value, expected in zip(names, actual, reference):
         error = (value.float() - expected.float()).norm()
@@ -1586,13 +1591,12 @@ def test_npu_hadamard_padded_width_autocast(npu_backend, dtype):
 def test_packed_csa_scatter_rows_without_native_symbol(monkeypatch):
     import torch_npu
 
-    from transformer_engine.plugin.core.manager import get_default_manager
+    from transformer_engine.plugin.core.backends.vendor.npu.npu import _AssemblePackedRows
 
     monkeypatch.delattr(torch_npu, "npu_scatter_nd_update_", raising=False)
     rows = torch.tensor([2, 0], device="npu")
-    output = torch.zeros(3, 2, device=rows.device, dtype=torch.bfloat16)
-    values = output.new_tensor([[1, 2], [3, 4]])
-    get_default_manager().call("packed_csa_scatter_rows_", output, rows, values)
+    values = torch.tensor([[1, 2], [3, 4]], device=rows.device, dtype=torch.bfloat16)
+    output = _AssemblePackedRows.apply(3, (rows,), values)
     torch.testing.assert_close(output, output.new_tensor([[3, 4], [0, 0], [1, 2]]))
 
 
@@ -1646,19 +1650,23 @@ def test_native_packed_csa_interleaved_group_gradients(monkeypatch):
 
 
 @requires_npu
-def test_batched_indexer_clips_cp_key_prefix(monkeypatch):
+@pytest.mark.parametrize(("ratio", "native_calls"), [(4, 1), (128, 1), (129, 0)])
+def test_batched_indexer_clips_cp_key_prefix(monkeypatch, ratio, native_calls):
     from unittest.mock import patch
 
     from transformer_engine.plugin.core.manager import get_default_manager
 
-    pytest.importorskip("cann_ops_transformer")
+    cann_ops = pytest.importorskip("cann_ops_transformer")
     manager = get_default_manager()
     device = torch.device("npu")
     cu_q = torch.tensor([0, 0, 6, 8, 17, 17], dtype=torch.int32, device=device)
     cu_k = cu_q.new_tensor([0, 2, 5, 5, 11, 14])
-    offsets = cu_q.new_tensor([0, 5, 0, 0, 0])
+    offset = 2 * ratio - 3
+    offsets = cu_q.new_tensor([0, offset, 0, 0, 0])
     starts = cu_q.new_tensor([2] * 6 + [5] * 11)
-    lengths = cu_q.new_tensor([1, 1, 2, 2, 2, 2, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2])
+    lengths = cu_q.new_tensor(
+        [(offset + i) // ratio for i in range(1, 7)] + [0, 0] + [i // ratio for i in range(1, 10)]
+    )
     torch.manual_seed(531)
     q = torch.randn(17, 8, 128, device=device, dtype=torch.bfloat16)
     k = torch.randn(14, 128, device=device, dtype=q.dtype)
@@ -1667,15 +1675,18 @@ def test_batched_indexer_clips_cp_key_prefix(monkeypatch):
     def run():
         return manager.call(
             "packed_csa_indexer_topk", q, k, w, starts, lengths, 6, 1, 128**-0.5,
-            document_layout=(cu_q, cu_k, offsets, 4),
+            document_layout=(cu_q, cu_k, offsets, ratio),
         )
 
     monkeypatch.setenv("NVTE_NPU_NATIVE_PACKED_CSA", "0")
     expected = run()
     monkeypatch.setenv("NVTE_NPU_NATIVE_PACKED_CSA", "1")
-    with patch.object(manager, "call", wraps=manager.call) as calls:
+    with (
+        patch.object(
+            cann_ops, "lightning_indexer_metadata", wraps=cann_ops.lightning_indexer_metadata
+        ) as metadata,
+        patch.object(cann_ops, "lightning_indexer", wraps=cann_ops.lightning_indexer) as indexer,
+    ):
         actual = run()
-    names = [call.args[0] for call in calls.call_args_list]
-    assert names.count("lightning_indexer_v2_metadata") == names.count("lightning_indexer_v2") == 1
-    assert "lightning_indexer" not in names
+    assert metadata.call_count == indexer.call_count == native_calls
     torch.testing.assert_close(actual, expected)

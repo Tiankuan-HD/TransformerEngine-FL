@@ -2385,10 +2385,7 @@ def _validate_packed_csa_ops(
 
         native_ops = []
         if has_indexer:
-            for symbol in ("lightning_indexer_metadata", "lightning_indexer"):
-                if not callable(getattr(cann_ops_transformer, symbol, None)):
-                    raise RuntimeError(f"NVTE_NPU_NATIVE_PACKED_CSA=1 requires cann_ops_transformer.{symbol}.")
-            ops.extend(("lightning_indexer_v2_metadata", "lightning_indexer_v2"))
+            native_ops.extend(("lightning_indexer_metadata", "lightning_indexer"))
         if not use_loss or sparse_loss:
             native_ops.extend(("sparse_flash_mla_metadata", "sparse_flash_mla"))
             if needs_grad:
@@ -2403,7 +2400,6 @@ def _validate_packed_csa_ops(
         for name in native_ops:
             if not callable(getattr(cann_ops_transformer, name, None)):
                 raise RuntimeError(f"NVTE_NPU_NATIVE_PACKED_CSA=1 requires cann_ops_transformer.{name}.")
-        ops.extend(native_ops)
     for name in ops:
         manager.resolve(name)
 
@@ -2425,6 +2421,7 @@ def _native_packed_csa_indexer(q, k, weights, topk, scale, layout):
     cu_q, cu_k, offsets, ratio = layout
     if (
         torch.npu.is_current_stream_capturing()
+        or not 1 <= ratio <= 128
         or q.dtype not in (torch.bfloat16, torch.float16)
         or q.shape[-1] != 128
         or q.shape[1] > 64
@@ -2442,28 +2439,7 @@ def _native_packed_csa_indexer(q, k, weights, topk, scale, layout):
     ):
         return None
     scaled = (weights.float() * scale).to(weights.dtype)
-    if 1 <= ratio <= 128:
-        return _batched_packed_indexer(q, k, scaled, topk, ratio, spans)
-    out = torch.full((q.size(0), topk), -1, dtype=torch.int32, device=q.device)
-    manager = get_default_manager()
-    for qs, qe, ks, ke, offset in spans:
-        if qs == qe or ks == ke:
-            continue
-        first = max(0, ratio - offset - 1)
-        for start in range(first, min(qe - qs, first + ratio)):
-            last = start + (qe - qs - 1 - start) // ratio * ratio
-            end = ks + (offset + last + 1) // ratio
-            rows = slice(qs + start, qe, ratio)
-            selected, _ = manager.call(
-                "lightning_indexer",
-                q[rows].contiguous()[None],
-                k[ks:end].contiguous()[None, :, None],
-                scaled[rows].reshape(1, -1, q.size(1)).contiguous(),
-                sparse_count=topk,
-                sparse_mode=3,
-            )
-            out[rows] = selected[0, :, 0]
-    return out
+    return _batched_packed_indexer(q, k, scaled, topk, ratio, spans)
 
 
 def _row_selection(spans, device):
@@ -2487,6 +2463,8 @@ def _batched_packed_indexer(q, k, weights, topk, ratio, spans):
     if not q_spans:
         return q.new_full((q.size(0), topk), -1, dtype=torch.int32)
 
+    import cann_ops_transformer
+
     q_rows = _row_selection(q_spans, q.device)
     k_rows = _row_selection(k_spans, k.device)
     options = dict(
@@ -2499,14 +2477,13 @@ def _batched_packed_indexer(q, k, weights, topk, ratio, spans):
     )
     if ratio > 1:
         options["cmp_residual_k"] = torch.tensor(residuals, dtype=torch.int32, device=q.device)
-    manager = get_default_manager()
-    metadata = manager.call(
-        "lightning_indexer_v2_metadata", q.size(1), 1, q.size(2), topk,
+    metadata = cann_ops_transformer.lightning_indexer_metadata(
+        q.size(1), 1, q.size(2), topk,
         batch_size=len(q_spans), max_seqlen_q=max(b - a for a, b in q_spans),
         max_seqlen_k=max(b - a for a, b in k_spans), **options,
     )
-    selected, _ = manager.call(
-        "lightning_indexer_v2", q[q_rows].contiguous(), k[k_rows, None].contiguous(),
+    selected, _ = cann_ops_transformer.lightning_indexer(
+        q[q_rows].contiguous(), k[k_rows, None].contiguous(),
         weights[q_rows].reshape(-1, q.size(1)).float().contiguous(), topk,
         metadata=metadata, **options,
     )
@@ -2518,63 +2495,15 @@ def _batched_packed_indexer(q, k, weights, topk, ratio, spans):
     return out
 
 
-def lightning_indexer_v2_metadata(*args, **kwargs):
-    import cann_ops_transformer
-
-    return cann_ops_transformer.lightning_indexer_metadata(*args, **kwargs)
-
-
-def lightning_indexer_v2(*args, **kwargs):
-    import cann_ops_transformer
-
-    return cann_ops_transformer.lightning_indexer(*args, **kwargs)
-
-
 @lru_cache(None)
 def has_mla_ops():
     return find_spec("cann_ops_transformer") is not None
 
 
-def sparse_flash_mla_metadata(*args, **kwargs):
-    import cann_ops_transformer
-
-    return cann_ops_transformer.sparse_flash_mla_metadata(*args, **kwargs)
-
-
-def sparse_flash_mla(*args, **kwargs):
-    import cann_ops_transformer
-
-    return cann_ops_transformer.sparse_flash_mla(*args, **kwargs)
-
-
-def sparse_flash_mla_grad_metadata(*args, **kwargs):
-    import cann_ops_transformer
-
-    return cann_ops_transformer.sparse_flash_mla_grad_metadata(*args, **kwargs)
-
-
-def sparse_flash_mla_grad(*args, **kwargs):
-    import cann_ops_transformer
-
-    return cann_ops_transformer.sparse_flash_mla_grad(*args, **kwargs)
-
-
-def sparse_lightning_indexer_kl_loss_grad_metadata(*args, **kwargs):
-    import cann_ops_transformer
-
-    return cann_ops_transformer.sparse_lightning_indexer_kl_loss_grad_metadata(*args, **kwargs)
-
-
-def sparse_lightning_indexer_kl_loss_grad(*args, **kwargs):
-    import cann_ops_transformer
-
-    return cann_ops_transformer.sparse_lightning_indexer_kl_loss_grad(*args, **kwargs)
-
-
 class _PackedCSAAttention(torch.autograd.Function):
     @staticmethod
     def forward(ctx, q, raw, compressed, sink, ids, options, lengths, scale, teacher):
-        manager = get_default_manager()
+        import cann_ops_transformer
 
         inputs = dict(
             ori_kv=raw,
@@ -2584,21 +2513,21 @@ class _PackedCSAAttention(torch.autograd.Function):
             softmax_scale=scale,
             **options,
         )
-        meta = manager.call(
-            "sparse_flash_mla_metadata", q.size(1), 1, q.size(2), **lengths, **options
+        meta = cann_ops_transformer.sparse_flash_mla_metadata(
+            q.size(1), 1, q.size(2), **lengths, **options
         )
-        out, lse = manager.call(
-            "sparse_flash_mla", q, metadata=meta, return_softmax_lse=True, **inputs
+        out, lse = cann_ops_transformer.sparse_flash_mla(
+            q, metadata=meta, return_softmax_lse=True, **inputs
         )
         grad_metadata = None
         if teacher and _needs_mla_grad_metadata(q.device):
-            grad_metadata = manager.call(
-                "sparse_flash_mla_grad_metadata", q.size(1), 1, q.size(2), **lengths, **options
+            grad_metadata = cann_ops_transformer.sparse_flash_mla_grad_metadata(
+                q.size(1), 1, q.size(2), **lengths, **options
             )
         mass = None
         if teacher:
-            *_, mass = manager.call(
-                "sparse_flash_mla_grad", q, torch.zeros_like(q), out, lse, metadata=grad_metadata, **inputs
+            *_, mass = cann_ops_transformer.sparse_flash_mla_grad(
+                q, torch.zeros_like(q), out, lse, metadata=grad_metadata, **inputs
             )
             ctx.mark_non_differentiable(mass)
         ctx.save_for_backward(q, raw, compressed, sink, ids, out, lse, grad_metadata)
@@ -2609,15 +2538,14 @@ class _PackedCSAAttention(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, dout, _):
-        manager = get_default_manager()
+        import cann_ops_transformer
 
         q, raw, compressed, sink, ids, out, lse, grad_metadata = ctx.saved_tensors
         if grad_metadata is None and _needs_mla_grad_metadata(q.device):
-            grad_metadata = manager.call(
-                "sparse_flash_mla_grad_metadata", q.size(1), 1, q.size(2), **ctx.lengths, **ctx.options
+            grad_metadata = cann_ops_transformer.sparse_flash_mla_grad_metadata(
+                q.size(1), 1, q.size(2), **ctx.lengths, **ctx.options
             )
-        dq, dk, dc, ds, *_ = manager.call(
-            "sparse_flash_mla_grad",
+        dq, dk, dc, ds, *_ = cann_ops_transformer.sparse_flash_mla_grad(
             q,
             dout.contiguous(),
             out,
@@ -2636,21 +2564,19 @@ class _PackedCSAAttention(torch.autograd.Function):
 class _PackedCSAIndexerLoss(torch.autograd.Function):
     @staticmethod
     def forward(ctx, iq, ik, scaled, ids, mass, options, lengths, heads):
-        manager = get_default_manager()
+        import cann_ops_transformer
 
         sums = mass.sum(-1, keepdim=True)
         active = sums * heads > 1e-10
         target = torch.where(active, mass / torch.where(active, sums, 1.0), 0.0)
-        meta = manager.call(
-            "sparse_lightning_indexer_kl_loss_grad_metadata",
+        meta = cann_ops_transformer.sparse_lightning_indexer_kl_loss_grad_metadata(
             iq.size(1),
             1,
             iq.size(-1),
             **options,
             **lengths,
         )
-        dq, dk, dw, prob = manager.call(
-            "sparse_lightning_indexer_kl_loss_grad",
+        dq, dk, dw, prob = cann_ops_transformer.sparse_lightning_indexer_kl_loss_grad(
             iq,
             ik,
             scaled,
@@ -2693,7 +2619,7 @@ class _AssemblePackedRows(torch.autograd.Function):
             if isinstance(rows, slice):
                 output[rows].copy_(part)
             else:
-                get_default_manager().call("packed_csa_scatter_rows_", output, rows, part)
+                packed_csa_scatter_rows_(output, rows, part)
         return output
 
     @staticmethod

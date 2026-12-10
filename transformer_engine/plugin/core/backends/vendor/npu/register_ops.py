@@ -78,14 +78,6 @@ def register_builtins(registry) -> None:
             priority=100,
         ),
         OpImpl(
-            op_name="packed_csa_scatter_rows_",
-            impl_id="vendor.npu",
-            kind=BackendImplKind.VENDOR,
-            fn=_bind_is_available(npu.packed_csa_scatter_rows_, is_avail),
-            vendor="NPU",
-            priority=100,
-        ),
-        OpImpl(
             op_name="packed_csa_indexer_topk",
             impl_id="vendor.npu",
             kind=BackendImplKind.VENDOR,
@@ -386,90 +378,6 @@ def register_builtins(registry) -> None:
             priority=100,
         ),
     ]
-
-    import torch_npu
-
-    if hasattr(torch_npu, "npu_lightning_indexer"):
-        impls.append(
-            OpImpl(
-                op_name="lightning_indexer",
-                impl_id="vendor.npu",
-                kind=BackendImplKind.VENDOR,
-                fn=_bind_is_available(torch_npu.npu_lightning_indexer, is_avail),
-                vendor="NPU",
-                priority=100,
-            )
-        )
-
-    if npu.has_mla_ops():
-        impls.extend(
-            [
-                OpImpl(
-                    op_name="lightning_indexer_v2_metadata",
-                    impl_id="vendor.npu",
-                    kind=BackendImplKind.VENDOR,
-                    fn=_bind_is_available(npu.lightning_indexer_v2_metadata, is_avail),
-                    vendor="NPU",
-                    priority=100,
-                ),
-                OpImpl(
-                    op_name="lightning_indexer_v2",
-                    impl_id="vendor.npu",
-                    kind=BackendImplKind.VENDOR,
-                    fn=_bind_is_available(npu.lightning_indexer_v2, is_avail),
-                    vendor="NPU",
-                    priority=100,
-                ),
-                OpImpl(
-                    op_name="sparse_flash_mla_metadata",
-                    impl_id="vendor.npu",
-                    kind=BackendImplKind.VENDOR,
-                    fn=_bind_is_available(npu.sparse_flash_mla_metadata, is_avail),
-                    vendor="NPU",
-                    priority=100,
-                ),
-                OpImpl(
-                    op_name="sparse_flash_mla",
-                    impl_id="vendor.npu",
-                    kind=BackendImplKind.VENDOR,
-                    fn=_bind_is_available(npu.sparse_flash_mla, is_avail),
-                    vendor="NPU",
-                    priority=100,
-                ),
-                OpImpl(
-                    op_name="sparse_flash_mla_grad_metadata",
-                    impl_id="vendor.npu",
-                    kind=BackendImplKind.VENDOR,
-                    fn=_bind_is_available(npu.sparse_flash_mla_grad_metadata, is_avail),
-                    vendor="NPU",
-                    priority=100,
-                ),
-                OpImpl(
-                    op_name="sparse_flash_mla_grad",
-                    impl_id="vendor.npu",
-                    kind=BackendImplKind.VENDOR,
-                    fn=_bind_is_available(npu.sparse_flash_mla_grad, is_avail),
-                    vendor="NPU",
-                    priority=100,
-                ),
-                OpImpl(
-                    op_name="sparse_lightning_indexer_kl_loss_grad_metadata",
-                    impl_id="vendor.npu",
-                    kind=BackendImplKind.VENDOR,
-                    fn=_bind_is_available(npu.sparse_lightning_indexer_kl_loss_grad_metadata, is_avail),
-                    vendor="NPU",
-                    priority=100,
-                ),
-                OpImpl(
-                    op_name="sparse_lightning_indexer_kl_loss_grad",
-                    impl_id="vendor.npu",
-                    kind=BackendImplKind.VENDOR,
-                    fn=_bind_is_available(npu.sparse_lightning_indexer_kl_loss_grad, is_avail),
-                    vendor="NPU",
-                    priority=100,
-                ),
-            ]
-        )
 
     impls.extend(_triton_permutation_impls(is_avail))
 
