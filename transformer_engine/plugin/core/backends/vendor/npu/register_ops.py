@@ -59,7 +59,6 @@ def register_builtins(registry) -> None:
             fn=_bind_is_available(backend.hadamard_transform, is_avail),
             vendor="NPU",
             priority=100,
-            allow_fallback=False,
         ),
         # FlashAttention class getter
         OpImpl(
@@ -77,7 +76,6 @@ def register_builtins(registry) -> None:
             fn=_bind_is_available(npu.packed_csa_attention, is_avail),
             vendor="NPU",
             priority=100,
-            allow_fallback=False,
         ),
         OpImpl(
             op_name="packed_csa_scatter_rows_",
@@ -86,7 +84,6 @@ def register_builtins(registry) -> None:
             fn=_bind_is_available(npu.packed_csa_scatter_rows_, is_avail),
             vendor="NPU",
             priority=100,
-            allow_fallback=False,
         ),
         OpImpl(
             op_name="packed_csa_indexer_topk",
@@ -95,7 +92,6 @@ def register_builtins(registry) -> None:
             fn=_bind_is_available(npu.packed_csa_indexer_topk, is_avail),
             vendor="NPU",
             priority=100,
-            allow_fallback=False,
         ),
         OpImpl(
             op_name="packed_csa_attention_with_loss",
@@ -104,7 +100,6 @@ def register_builtins(registry) -> None:
             fn=_bind_is_available(npu.packed_csa_attention_with_loss, is_avail),
             vendor="NPU",
             priority=100,
-            allow_fallback=False,
         ),
         # LayerNorm forward
         OpImpl(
@@ -131,7 +126,6 @@ def register_builtins(registry) -> None:
             fn=_bind_is_available(backend.mla_interleaved_rope, is_avail),
             vendor="NPU",
             priority=100,
-            allow_fallback=False,
         ),
         # RMSNorm forward
         OpImpl(
@@ -304,7 +298,6 @@ def register_builtins(registry) -> None:
             ),
             vendor="NPU",
             priority=100,
-            allow_fallback=False,
         ),
         OpImpl(
             op_name="fused_topk_with_score_function_bwd",
@@ -315,7 +308,6 @@ def register_builtins(registry) -> None:
             ),
             vendor="NPU",
             priority=100,
-            allow_fallback=False,
         ),
         # MoE auxiliary scoring
         OpImpl(
@@ -327,7 +319,6 @@ def register_builtins(registry) -> None:
             ),
             vendor="NPU",
             priority=100,
-            allow_fallback=False,
         ),
         OpImpl(
             op_name="fused_score_for_moe_aux_loss_bwd",
@@ -338,7 +329,6 @@ def register_builtins(registry) -> None:
             ),
             vendor="NPU",
             priority=100,
-            allow_fallback=False,
         ),
         # MoE auxiliary loss
         OpImpl(
@@ -350,7 +340,6 @@ def register_builtins(registry) -> None:
             ),
             vendor="NPU",
             priority=100,
-            allow_fallback=False,
         ),
         OpImpl(
             op_name="fused_moe_aux_loss_bwd",
@@ -361,7 +350,6 @@ def register_builtins(registry) -> None:
             ),
             vendor="NPU",
             priority=100,
-            allow_fallback=False,
         ),
         # Dense GroupedTensor GEMM adaptation
         OpImpl(
@@ -410,7 +398,6 @@ def register_builtins(registry) -> None:
                 fn=_bind_is_available(torch_npu.npu_lightning_indexer, is_avail),
                 vendor="NPU",
                 priority=100,
-                allow_fallback=False,
             )
         )
 
@@ -424,7 +411,6 @@ def register_builtins(registry) -> None:
                     fn=_bind_is_available(npu.lightning_indexer_v2_metadata, is_avail),
                     vendor="NPU",
                     priority=100,
-                    allow_fallback=False,
                 ),
                 OpImpl(
                     op_name="lightning_indexer_v2",
@@ -433,7 +419,6 @@ def register_builtins(registry) -> None:
                     fn=_bind_is_available(npu.lightning_indexer_v2, is_avail),
                     vendor="NPU",
                     priority=100,
-                    allow_fallback=False,
                 ),
                 OpImpl(
                     op_name="sparse_flash_mla_metadata",
@@ -442,7 +427,6 @@ def register_builtins(registry) -> None:
                     fn=_bind_is_available(npu.sparse_flash_mla_metadata, is_avail),
                     vendor="NPU",
                     priority=100,
-                    allow_fallback=False,
                 ),
                 OpImpl(
                     op_name="sparse_flash_mla",
@@ -451,7 +435,6 @@ def register_builtins(registry) -> None:
                     fn=_bind_is_available(npu.sparse_flash_mla, is_avail),
                     vendor="NPU",
                     priority=100,
-                    allow_fallback=False,
                 ),
                 OpImpl(
                     op_name="sparse_flash_mla_grad_metadata",
@@ -460,7 +443,6 @@ def register_builtins(registry) -> None:
                     fn=_bind_is_available(npu.sparse_flash_mla_grad_metadata, is_avail),
                     vendor="NPU",
                     priority=100,
-                    allow_fallback=False,
                 ),
                 OpImpl(
                     op_name="sparse_flash_mla_grad",
@@ -469,7 +451,6 @@ def register_builtins(registry) -> None:
                     fn=_bind_is_available(npu.sparse_flash_mla_grad, is_avail),
                     vendor="NPU",
                     priority=100,
-                    allow_fallback=False,
                 ),
                 OpImpl(
                     op_name="sparse_lightning_indexer_kl_loss_grad_metadata",
@@ -478,7 +459,6 @@ def register_builtins(registry) -> None:
                     fn=_bind_is_available(npu.sparse_lightning_indexer_kl_loss_grad_metadata, is_avail),
                     vendor="NPU",
                     priority=100,
-                    allow_fallback=False,
                 ),
                 OpImpl(
                     op_name="sparse_lightning_indexer_kl_loss_grad",
@@ -487,7 +467,6 @@ def register_builtins(registry) -> None:
                     fn=_bind_is_available(npu.sparse_lightning_indexer_kl_loss_grad, is_avail),
                     vendor="NPU",
                     priority=100,
-                    allow_fallback=False,
                 ),
             ]
         )
