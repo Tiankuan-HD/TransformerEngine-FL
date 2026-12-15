@@ -2500,6 +2500,18 @@ def has_mla_ops():
     return find_spec("cann_ops_transformer") is not None
 
 
+def sparse_lightning_indexer_kl_loss_grad_metadata(*args, **kwargs):
+    import cann_ops_transformer
+
+    return cann_ops_transformer.sparse_lightning_indexer_kl_loss_grad_metadata(*args, **kwargs)
+
+
+def sparse_lightning_indexer_kl_loss_grad(*args, **kwargs):
+    import cann_ops_transformer
+
+    return cann_ops_transformer.sparse_lightning_indexer_kl_loss_grad(*args, **kwargs)
+
+
 class _PackedCSAAttention(torch.autograd.Function):
     @staticmethod
     def forward(ctx, q, raw, compressed, sink, ids, options, lengths, scale, teacher):

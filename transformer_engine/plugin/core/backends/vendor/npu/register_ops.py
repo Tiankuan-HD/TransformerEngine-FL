@@ -379,6 +379,81 @@ def register_builtins(registry) -> None:
         ),
     ]
 
+    import torch_npu
+
+    if hasattr(torch_npu, "npu_lightning_indexer"):
+        impls.append(
+            OpImpl(
+                op_name="lightning_indexer",
+                impl_id="vendor.npu",
+                kind=BackendImplKind.VENDOR,
+                fn=_bind_is_available(torch_npu.npu_lightning_indexer, is_avail),
+                vendor="NPU",
+                priority=100,
+                allow_fallback=False,
+            )
+        )
+
+    if hasattr(torch_npu, "npu_sparse_flash_attention"):
+        impls.append(
+            OpImpl(
+                op_name="sparse_flash_attention",
+                impl_id="vendor.npu",
+                kind=BackendImplKind.VENDOR,
+                fn=_bind_is_available(torch_npu.npu_sparse_flash_attention, is_avail),
+                vendor="NPU",
+                priority=100,
+                allow_fallback=False,
+            )
+        )
+
+    if hasattr(torch_npu, "npu_sparse_flash_attention_grad"):
+        impls.append(
+            OpImpl(
+                op_name="sparse_flash_attention_grad",
+                impl_id="vendor.npu",
+                kind=BackendImplKind.VENDOR,
+                fn=_bind_is_available(torch_npu.npu_sparse_flash_attention_grad, is_avail),
+                vendor="NPU",
+                priority=100,
+                allow_fallback=False,
+            )
+        )
+
+    if hasattr(torch_npu, "npu_sparse_lightning_indexer_grad_kl_loss"):
+        impls.append(
+            OpImpl(
+                op_name="sparse_lightning_indexer_grad_kl_loss",
+                impl_id="vendor.npu",
+                kind=BackendImplKind.VENDOR,
+                fn=_bind_is_available(torch_npu.npu_sparse_lightning_indexer_grad_kl_loss, is_avail),
+                vendor="NPU",
+                priority=100,
+                allow_fallback=False,
+            )
+        )
+
+
+    if npu.has_mla_ops():
+        import cann_ops_transformer
+
+        for name in (
+            "sparse_lightning_indexer_kl_loss_grad_metadata",
+            "sparse_lightning_indexer_kl_loss_grad",
+        ):
+            if callable(getattr(cann_ops_transformer, name, None)):
+                impls.append(
+                    OpImpl(
+                        op_name=name,
+                        impl_id="vendor.npu",
+                        kind=BackendImplKind.VENDOR,
+                        fn=_bind_is_available(getattr(npu, name), is_avail),
+                        vendor="NPU",
+                        priority=100,
+                        allow_fallback=False,
+                    )
+                )
+
     impls.extend(_triton_permutation_impls(is_avail))
 
     registry.register_many(impls)
