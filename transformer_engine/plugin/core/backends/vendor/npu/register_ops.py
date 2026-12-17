@@ -60,6 +60,15 @@ def register_builtins(registry) -> None:
             vendor="NPU",
             priority=100,
         ),
+        OpImpl(
+            op_name="sequence_parallel_linear",
+            impl_id="vendor.npu",
+            kind=BackendImplKind.VENDOR,
+            fn=_bind_is_available(backend.sequence_parallel_linear, is_avail),
+            vendor="NPU",
+            priority=100,
+            allow_fallback=False,
+        ),
         # FlashAttention class getter
         OpImpl(
             op_name="get_flash_attention_class",

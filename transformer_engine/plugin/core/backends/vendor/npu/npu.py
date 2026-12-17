@@ -10,6 +10,8 @@ by delegating to transformer_engine_npu (pip-installed from TransformerEngineNPU
 
 from __future__ import annotations
 
+from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 from functools import lru_cache
 from importlib.util import find_spec
 from math import prod
@@ -20,6 +22,7 @@ import os
 import torch
 import torch.distributed as dist
 from torch.autograd.function import once_differentiable
+from torch.utils._python_dispatch import TorchDispatchMode
 from torch.utils.checkpoint import checkpoint
 
 from ....logger_manager import get_logger
@@ -262,6 +265,255 @@ def supports_moe_counts(counts, hidden_size, element_size):
     return sent.min().item() > 0 and max_rows < 52428800
 
 
+_FLASH_REPLAY = ContextVar("npu_attention_replay", default=None)
+
+
+def _attention_tensor_meta(x):
+    return (x.device, x.dtype, tuple(x.shape), x.stride())
+
+
+def _attention_tensor_identity(x):
+    return (_attention_tensor_meta(x), x.data_ptr(), x._version)
+
+
+class _FlashReplayMode(TorchDispatchMode):
+    """Reuse only the fused operator below Autograd, never the Python attention output."""
+
+    def __init__(self, apply):
+        super().__init__()
+        self.apply = apply
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        kw = kwargs or {}
+        if func._schema.name != "npu::npu_fusion_attention":
+            return func(*args, **kw)
+        schema = func._schema.arguments
+        values = {arg.name: arg.default_value for arg in schema}
+        values.update((a.name, x) for a, x in zip(schema, args))
+        values.update(kw)
+        if (
+            values.get("keep_prob") != 1.0
+            or values.get("input_layout") != "TND"
+            or len(args) < 3
+            or any(x.dtype != torch.bfloat16 or x.device.type != "npu" for x in args[:3])
+            or values.get("pse") is not None
+            or any(r.alias_info is not None for r in func._schema.returns)
+        ):
+            return func(*args, **kw)
+        # Compare actual THD boundary lists, masks, scale, layout and all other
+        # scalar attributes. Query, key and value are newly computed tensors.
+        key = tuple(_attention_tensor_meta(x) for x in args[:3])
+        for field in schema[3:]:
+            x = values[field.name]
+            if torch.is_tensor(x):
+                if x.is_inference():
+                    return func(*args, **kw)
+                x = _attention_tensor_identity(x)
+            elif isinstance(x, list):
+                x = tuple(x)
+            key += (x,)
+        return self.apply("fa", key, lambda: func(*args, **kw))
+
+
+class _ReplayableNPUFlashAttention(NPUFlashAttention):
+    """Enable checkpoint-local replay for packed NPU attention."""
+
+    @staticmethod
+    @contextmanager
+    def replay_context(apply):
+        """Scope fused attention replay to the checkpoint that owns its tensors."""
+        token = _FLASH_REPLAY.set(apply)
+        try:
+            yield
+        finally:
+            _FLASH_REPLAY.reset(token)
+
+    def _forward_impl(self, *args, **kwargs):
+        # FlashAttentionBase.forward passes layout and precision options by name.
+        replay = _FLASH_REPLAY.get()
+        reuse = (
+            replay is not None
+            and self.training
+            and not self.attention_dropout
+            and self._layout_to_format(kwargs.get("qkv_layout")) == "thd"
+            and kwargs.get("inference_params") is None
+            and not kwargs.get("fp8", False)
+            and not kwargs.get("fp8_output", False)
+        )
+        with _FlashReplayMode(replay) if reuse else nullcontext():
+            return super()._forward_impl(*args, **kwargs)
+
+
+_SP_COMM_STREAMS = {}
+
+
+class _SequenceParallelWork:
+    """Keep buffers alive. A wait must not depend on subsequent side-stream ops."""
+
+    def __init__(self, work, done, src, out, name):
+        self.work = work
+        self.done = done
+        self.refs = (src, out)
+        self.device = src.device
+        self.name = name
+
+    def wait(self):
+        # Honor the backend's own completion contract, including backends that
+        # internally schedule communication on a third stream.
+        result = self.work.wait()
+        if result is False:
+            raise RuntimeError(f"{self.name} Work.wait returned False")
+        current = torch.npu.current_stream(self.device)
+        current.wait_event(self.done)
+        if self.refs is not None:
+            self.refs[1].record_stream(current)
+            self.refs = None
+        return result
+
+
+def _launch_sp_collective(inp, group, name, gather):
+    # Allocate on the consuming stream and make any contiguous copy before the
+    # dependency edge. Forward calls and existing tensor layouts remain intact.
+    src = inp.contiguous()
+    shape = list(src.shape)
+    if gather:
+        shape[0] *= 4
+    else:
+        if shape[0] % 4:
+            raise ValueError("TP4 reduce-scatter needs four equal leading shards")
+        shape[0] //= 4
+    out = torch.empty(shape, dtype=src.dtype, device=src.device)
+    main = torch.npu.current_stream(src.device)
+    side = _SP_COMM_STREAMS.get(src.device)
+    if side is None:
+        side = torch.npu.Stream(device=src.device)
+        _SP_COMM_STREAMS[src.device] = side
+    if main == side:
+        raise RuntimeError("The communication stream aliases the caller stream")
+    side.wait_stream(main)
+    with torch.npu.stream(side):
+        src.record_stream(side)
+        out.record_stream(side)
+        op = dist.all_gather_into_tensor if gather else dist.reduce_scatter_tensor
+        work = op(out, src, group=group, async_op=True)
+        if work is None:
+            raise RuntimeError(f"{name} did not return a Work")
+        done = torch.npu.Event()
+        done.record(side)
+    return out, _SequenceParallelWork(work, done, src, out, name)
+
+
+def _sp_gemm(left, right, left_usage, right_usage):
+    return _get_tenpu_gemm().general_gemm(
+        left.flatten(0, -2), right.flatten(0, -2), left_usage, right_usage, torch.bfloat16, bias=None
+    )
+
+
+class _SequenceParallelLinear(torch.autograd.Function):
+    """Rebuild the backward state from live inputs even when the row output is cached."""
+
+    @staticmethod
+    def forward(ctx, x, weight, group, row, cached):
+        from transformer_engine.pytorch.distributed import (
+            gather_along_first_dim,
+            reduce_scatter_along_first_dim,
+        )
+
+        ctx.save_for_backward(x, weight)
+        ctx.group = group
+        ctx.row = row
+        if cached is not None:
+            return cached.detach()
+        if not row:
+            x, _ = gather_along_first_dim(x, group)
+        out = _sp_gemm(x, weight, "LN", "RT").view(*x.shape[:-1], weight.shape[0])
+        if row:
+            out, _ = reduce_scatter_along_first_dim(out, group)
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        x, weight = ctx.saved_tensors
+        dy = grad_output.contiguous()
+        if ctx.row:
+            dy, gather = _launch_sp_collective(dy, ctx.group, "row dY", gather=True)
+            gather.wait()
+            dx = _sp_gemm(dy, weight, "LN", "RN") if ctx.needs_input_grad[0] else None
+            dw = _sp_gemm(dy, x, "LT", "RN") if ctx.needs_input_grad[1] else None
+        else:
+            # Gather X while computing dX, then reduce-scatter dX during dW.
+            full_x, gather = _launch_sp_collective(x, ctx.group, "column X", gather=True)
+            dx = _sp_gemm(dy, weight, "LN", "RN").view(*dy.shape[:-1], weight.shape[1])
+            dx, scatter = _launch_sp_collective(dx, ctx.group, "column dX", gather=False)
+            gather.wait()
+            dw = _sp_gemm(dy, full_x, "LT", "RN") if ctx.needs_input_grad[1] else None
+            scatter.wait()
+        if dx is not None:
+            dx = dx.view_as(x)
+        return dx, dw, None, None, None
+
+
+def _supports_sp_linear(module, x, weight):
+    from transformer_engine.pytorch.cpu_offload import is_cpu_offload_enabled
+    from transformer_engine.pytorch.quantization import FP8GlobalStateManager
+
+    return (
+        type(x) is torch.Tensor
+        and type(weight) is torch.nn.Parameter
+        and x.device.type == "npu"
+        and x.device == weight.device
+        and x.dtype == weight.dtype == torch.bfloat16
+        and x.ndim in (2, 3)
+        and (x.ndim == 2 or x.shape[1] == 1)
+        and 0 < x.shape[0] <= 65536
+        and x.shape[-1] == weight.shape[1]
+        and not weight.is_inference()
+        and weight.is_contiguous()
+        and weight.requires_grad
+        and not module.wgrad_store.delay_wgrad_compute()
+        and module.weight_names == ["weight"]
+        and not module.use_bias
+        and not module.return_bias
+        and not module.fuse_wgrad_accumulation
+        and not module.is_debug_iter()
+        and not module.fp8
+        and not module.fp8_calibration
+        and not FP8GlobalStateManager.is_fp8_enabled()
+        and not FP8GlobalStateManager.is_fp8_calibration()
+        and not module.is_fsdp2
+        and module.fsdp_group is None
+        and not is_cpu_offload_enabled()
+        and not any(
+            getattr(module, name, False)
+            for name in (
+                "ub_overlap_ag_fprop", "ub_overlap_rs_fprop", "ub_overlap_ag_dgrad",
+                "ub_overlap_rs_dgrad", "ub_bulk_dgrad", "ub_bulk_wgrad",
+            )
+        )
+    )
+
+
+def _supports_sp_rmsnorm(module, x):
+    return (
+        module.parallel_mode == "column"
+        and module.normalization == "RMSNorm"
+        and not module.return_layernorm_output
+        and module.layer_norm_weight.dtype == x.dtype
+        and module.layer_norm_weight.device == x.device
+    )
+
+
+def _agreed_fc2_output(recording, key, group, device):
+    cached, invalid = recording.take_row(key)
+    # All TP ranks vote, even on a local budget miss or unsupported tensor.
+    flags = torch.tensor([int(cached is not None), int(invalid)], device=device, dtype=torch.int32)
+    dist.all_reduce(flags, group=group)
+    hits, errors = flags.cpu().tolist()
+    if errors:
+        raise RuntimeError("FC2 replay order, metadata or tensor version changed")
+    return cached if hits == 4 else None
+
+
 class NPUBackend(TEFLBackendBase):
     """NPU backend delegating to transformer_engine_npu + torch_npu."""
 
@@ -432,7 +684,7 @@ class NPUBackend(TEFLBackendBase):
         Returns the adapter that bridges TE-FL's calling convention
         to NPU's FlashAttention interface.
         """
-        return NPUFlashAttention
+        return _ReplayableNPUFlashAttention
 
     # ===================== LayerNorm =====================
 
@@ -944,6 +1196,63 @@ class NPUBackend(TEFLBackendBase):
         opt.multi_tensor_compute_scale_inv_e8m0(chunk_size, noop_flag, tensor_lists)
 
     # ===================== GEMM =====================
+
+    def sequence_parallel_linear(self, module, x, recording):
+        """Return None before computation when the caller should use its standard TE path."""
+        group = module.tp_group
+        if (
+            not module.training
+            or not module.sequence_parallel
+            or module.parallel_mode not in ("column", "row")
+            or group is None
+            or dist.get_world_size(group) != 4
+            or torch.npu.is_current_stream_capturing()
+        ):
+            return None
+        backends = str(dist.get_backend_config(group)).lower().replace(" ", "").split(",")
+        if "npu:flagcx" not in backends and str(dist.get_backend(group)).lower() != "flagcx":
+            return None
+        weight = getattr(module, "weight", None)
+        row = module.parallel_mode == "row"
+        fc2 = row and recording is not None
+        normalized = hasattr(module, "layer_norm_weight")
+        valid = (
+            _supports_sp_linear(module, x, weight)
+            and (not row or x.shape[0] % 4 == 0)
+            and (not normalized or _supports_sp_rmsnorm(module, x))
+        )
+        cached = None
+        if fc2:
+            key = None
+            if valid:
+                key = (
+                    id(module), id(group), weight.data_ptr(), weight._version,
+                    x.device, x.dtype, x.shape, x.stride(),
+                )
+            if recording.replaying:
+                cached = _agreed_fc2_output(recording, key, group, x.device)
+                if cached is None:
+                    return None
+            elif not valid:
+                recording.save_row(None, None)
+        if not valid:
+            return None
+
+        with module.prepare_forward_ctx(x) as inputs:
+            if normalized:
+                inputs, _, _ = self.rmsnorm_fwd(
+                    inputs, module.layer_norm_weight, module.eps, None, None,
+                    torch.bfloat16, 0, module.zero_centered_gamma,
+                )
+            output = _SequenceParallelLinear.apply(inputs, weight, group, row, cached)
+            if fc2 and not recording.replaying:
+                expected = (x.shape[0] // 4, *x.shape[1:-1], weight.shape[0])
+                reusable = (
+                    not torch.is_grad_enabled() and output.shape == expected
+                    and output.dtype == torch.bfloat16 and output.is_contiguous()
+                )
+                recording.save_row(key, output if reusable else None)
+            return output
 
     def generic_gemm(
         self,
