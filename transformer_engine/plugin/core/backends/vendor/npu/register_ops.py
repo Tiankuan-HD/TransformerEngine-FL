@@ -42,7 +42,7 @@ def register_builtins(registry) -> None:
     if not backend.is_available():
         return
 
-    from . import triton_router
+    from . import dsa, triton_router
 
     is_avail = backend.is_available
 
@@ -433,14 +433,14 @@ def register_builtins(registry) -> None:
             )
         )
 
-
+    kl_ops = (
+        "sparse_lightning_indexer_kl_loss_grad_metadata",
+        "sparse_lightning_indexer_kl_loss_grad",
+    )
     if npu.has_mla_ops():
         import cann_ops_transformer
 
-        for name in (
-            "sparse_lightning_indexer_kl_loss_grad_metadata",
-            "sparse_lightning_indexer_kl_loss_grad",
-        ):
+        for name in kl_ops:
             if callable(getattr(cann_ops_transformer, name, None)):
                 impls.append(
                     OpImpl(
@@ -453,6 +453,30 @@ def register_builtins(registry) -> None:
                         allow_fallback=False,
                     )
                 )
+
+    # Validate dependencies here so the model only needs the composite interfaces.
+    registered = {impl.op_name for impl in impls}
+    if {"lightning_indexer", "sparse_flash_attention", "sparse_flash_attention_grad"} <= registered:
+        dsa_ops = [
+            dsa.dsa_prepare_absorbed_inputs,
+            dsa.dsa_qk_topk,
+            dsa.dsa_absorbed_sparse_attention,
+            dsa.dsa_attention,
+        ]
+        if registered.issuperset(kl_ops):
+            dsa_ops.append(dsa.dsa_qk_topk_with_loss)
+        for fn in dsa_ops:
+            impls.append(
+                OpImpl(
+                    op_name=fn.__name__,
+                    impl_id="vendor.npu",
+                    kind=BackendImplKind.VENDOR,
+                    fn=_bind_is_available(fn, is_avail),
+                    vendor="NPU",
+                    priority=100,
+                    allow_fallback=False,
+                )
+            )
 
     impls.extend(_triton_permutation_impls(is_avail))
 
