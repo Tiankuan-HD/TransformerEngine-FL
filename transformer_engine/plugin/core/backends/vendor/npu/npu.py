@@ -18,6 +18,7 @@ from math import prod
 from typing import Any, List, Optional, Tuple, Union
 import math
 import os
+from weakref import WeakKeyDictionary
 
 import torch
 import torch.distributed as dist
@@ -409,6 +410,61 @@ def _sp_gemm(left, right, left_usage, right_usage):
     )
 
 
+_SP_MC2_COMMS = WeakKeyDictionary()
+
+
+def _sp_mc2_comm(group, device):
+    """Agree once per FlagCX TP group, including ranks without MC² support."""
+    if group in _SP_MC2_COMMS:
+        return _SP_MC2_COMMS[group]
+
+    local_size = int(os.getenv("LOCAL_WORLD_SIZE", "0"))
+    capable = (
+        local_size >= 4
+        and len({rank // local_size for rank in dist.get_process_group_ranks(group)}) == 1
+        and device.index == int(os.getenv("LOCAL_RANK", "-1"))
+        and "910" in torch.npu.get_device_name(device.index)
+        and callable(getattr(_get_torch_npu(), "npu_all_gather_base_mm", None))
+        and not any(os.getenv(key) for key in ("HCCL_BUFFSIZE", "HCCL_ALGO", "HCCL_DETERMINISTIC"))
+    )
+    # Initialize the communicator before looking up its name. Every rank takes
+    # the same path even if its local runtime lacks the fused operator.
+    ready = torch.tensor([int(capable)], dtype=torch.int32, device=device)
+    dist.all_reduce(ready, group=group)
+    name = None
+    if ready.item() == 4:
+        try:
+            name = _communicator(group, device)
+        except (AttributeError, RuntimeError, TypeError, ValueError):
+            name = None
+        ready.fill_(int(isinstance(name, str) and bool(name)))
+        dist.all_reduce(ready, group=group)
+        if ready.item() != 4:
+            name = None
+    _SP_MC2_COMMS[group] = name
+    return name
+
+
+def _sp_gather_mm(x, weight, group):
+    # These projection dimensions are shared across all four TP ranks. The
+    # backend has already checked BF16, bias, sequence layout and TP size.
+    rows, width = x.shape[0], weight.shape[0]
+    if x.shape[-1] != 5120 or width not in (3584, 4120, 8704) or not 512 <= rows <= 16384:
+        return None
+    name = _sp_mc2_comm(group, x.device)
+    if name is None:
+        return None
+
+    # Never retry with a second collective after the fused operation launches.
+    out, _ = _get_torch_npu().npu_all_gather_base_mm(
+        x.contiguous().view(rows, -1), weight.t(), name, 4,
+        bias=None, gather_index=0, gather_output=False, comm_mode="ai_cpu",
+    )
+    if out.shape != (4 * rows, width) or out.dtype != x.dtype or out.device != x.device:
+        raise RuntimeError("Unexpected sequence-parallel AllGatherMatmul result")
+    return out.view(4 * rows, *x.shape[1:-1], width)
+
+
 class _SequenceParallelLinear(torch.autograd.Function):
     """Rebuild the backward state from live inputs even when the row output is cached."""
 
@@ -425,6 +481,9 @@ class _SequenceParallelLinear(torch.autograd.Function):
         if cached is not None:
             return cached.detach()
         if not row:
+            fused = _sp_gather_mm(x, weight, group)
+            if fused is not None:
+                return fused
             x, _ = gather_along_first_dim(x, group)
         out = _sp_gemm(x, weight, "LN", "RT").view(*x.shape[:-1], weight.shape[0])
         if row:
