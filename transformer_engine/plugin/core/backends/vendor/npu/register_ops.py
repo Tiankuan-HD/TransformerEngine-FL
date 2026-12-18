@@ -42,7 +42,7 @@ def register_builtins(registry) -> None:
     if not backend.is_available():
         return
 
-    from . import triton_router
+    from . import dsa, triton_router
 
     is_avail = backend.is_available
 
@@ -387,6 +387,37 @@ def register_builtins(registry) -> None:
             priority=100,
         ),
     ]
+
+    import torch_npu
+
+    # Megatron dispatches once per DSA entry point. The NPU backend calls
+    # its native primitives directly, including during autograd backward.
+    required = (
+        "npu_lightning_indexer",
+        "npu_sparse_flash_attention",
+        "npu_sparse_flash_attention_grad",
+    )
+    if all(callable(getattr(torch_npu, name, None)) for name in required):
+        dsa_ops = [
+            dsa.dsa_prepare_absorbed_inputs,
+            dsa.dsa_qk_topk,
+            dsa.dsa_absorbed_sparse_attention,
+            dsa.dsa_attention,
+        ]
+        if dsa.has_sparse_indexer_loss():
+            dsa_ops.append(dsa.dsa_qk_topk_with_loss)
+        for fn in dsa_ops:
+            impls.append(
+                OpImpl(
+                    op_name=fn.__name__,
+                    impl_id="vendor.npu",
+                    kind=BackendImplKind.VENDOR,
+                    fn=_bind_is_available(fn, is_avail),
+                    vendor="NPU",
+                    priority=100,
+                    allow_fallback=False,
+                )
+            )
 
     impls.extend(_triton_permutation_impls(is_avail))
 
