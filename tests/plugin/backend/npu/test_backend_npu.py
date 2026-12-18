@@ -1456,6 +1456,63 @@ def test_packed_csa_student_log_probability_clipping(sparse):
     torch.testing.assert_close(grad, torch.zeros_like(iq), atol=1e-6, rtol=0)
 
 
+@pytest.mark.parametrize("ratio,with_loss", [(0, False), (128, False), (4, False), (4, True)])
+@pytest.mark.parametrize("device", ["cpu", pytest.param("npu", marks=requires_npu)])
+def test_packed_csa_padding_only_shard(monkeypatch, ratio, with_loss, device):
+    """A CP shard can have physical rows but no logical queries in any document."""
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from transformer_engine.plugin.core.backends.vendor.npu import npu
+
+    if device == "cpu":
+        if not hasattr(torch, "npu"):
+            monkeypatch.setattr(torch, "npu", SimpleNamespace(), raising=False)
+        monkeypatch.setattr(torch.npu, "is_current_stream_capturing", lambda: False, raising=False)
+    rows, heads = 4, 8
+
+    def activation(*shape, dtype=torch.bfloat16):
+        return torch.randn(shape, device=device, dtype=dtype, requires_grad=True)
+
+    q, kv = activation(rows, heads, 512), activation(8, 512)
+    sink = activation(heads, dtype=torch.float32)
+    inputs = (q, kv, sink)
+    # Earlier documents may have compressed keys even on a padding-only rank.
+    segments = torch.tensor([[0, 0, -1, 128, 0, 2, 0], [0, 0, -1, 128, 2, 4, 0]],
+                            device=device, dtype=torch.int32)
+    width = 512 if ratio == 4 else 0
+    ids = torch.full((rows, 128 + width), -1, device=device, dtype=torch.int32)
+    topk = ids[:, :width] if width else None
+    layout = (segments, rows, 128, ratio, None, topk)
+    if with_loss:
+        iq, ik, weights = activation(rows, heads, 128), activation(4, 128), activation(rows, heads)
+        inputs += (iq, ik, weights)
+
+    def run():
+        if with_loss:
+            values = npu.packed_csa_attention_with_loss(
+                q, kv, sink, ids, 512**-0.5, iq, ik, weights, kv[rows:].detach(),
+                topk, 128, 128**-0.5, None, document_layout=layout,
+            )
+        else:
+            values = (npu.packed_csa_attention(q, kv, sink, ids, 512**-0.5, document_layout=layout),)
+        gradients = torch.autograd.grad(values, inputs, tuple(torch.ones_like(v) for v in values))
+        return (*values, *gradients)
+
+    # Use eager reference math as the numerical oracle, without checkpoint recomputation.
+    with patch.object(npu, "_native_enabled", return_value=False), patch.object(
+        npu, "_checkpoint", lambda fn, *args: fn(*args)
+    ):
+        expected = run()
+    with patch.object(npu, "_native_enabled", return_value=True), patch.object(
+        npu, "_tiles", side_effect=AssertionError("padding fell back")
+    ):
+        actual = run()
+    for result, reference in zip(actual, expected):
+        torch.testing.assert_close(result, reference, rtol=0, atol=0)
+        assert torch.count_nonzero(result).item() == 0
+
+
 @requires_npu
 def test_packed_csa_missing_native_package(monkeypatch):
     from transformer_engine.plugin.core.backends.vendor.npu import npu

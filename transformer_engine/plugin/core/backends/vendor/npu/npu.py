@@ -3003,6 +3003,23 @@ def _prefix(spans, device):
     return torch.tensor([0, *sizes], device=device, dtype=torch.int32).cumsum(0, dtype=torch.int32)
 
 
+class _PaddingOnlyAttention(torch.autograd.Function):
+    """Zero local queries still need a dKV edge to the CP gather backward."""
+
+    @staticmethod
+    def forward(ctx, q, kv, sink):
+        # Retain only metadata, not the full gathered KV or the query activations.
+        ctx.specs = tuple((t.shape, t.dtype) for t in (q, kv, sink))
+        return q.new_zeros((q.size(0), q.size(1) * q.size(2)))
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        return tuple(
+            grad_output.new_zeros(shape, dtype=dtype) if needed else None
+            for (shape, dtype), needed in zip(ctx.specs, ctx.needs_input_grad)
+        )
+
+
 def _native_packed_csa_attention(q, kv, sink, scale, layout, indexer_inputs=None):
     segments, compressed_base, window, ratio, mapping, topk = layout
     if (
@@ -3035,7 +3052,7 @@ def _native_packed_csa_attention(q, kv, sink, scale, layout, indexer_inputs=None
         if ks < 0 or (indexer_inputs is not None and ce > cs and qe - qs > 8192):
             return None
         groups[ce > cs].append(((qs, qe), (ks, ke), (cs, ce), residual))
-    if not any(groups.values()) or any(len(group) > 256 for group in groups.values()):
+    if any(len(group) > 256 for group in groups.values()):
         return None
 
     device = q.device
@@ -3043,6 +3060,11 @@ def _native_packed_csa_attention(q, kv, sink, scale, layout, indexer_inputs=None
     loss = None
     if indexer_inputs is not None:
         loss = sum(t.flatten()[:0].sum(dtype=torch.float32) for t in (iq, ik, weights))
+    if not any(groups.values()):
+        # All query spans are empty. Keep the zero loss above connected to the
+        # indexer K gather, and skip both the MLA kernels and reference tiling.
+        return _PaddingOnlyAttention.apply(q, kv, sink), loss
+
     for has_cmp, docs in groups.items():
         if not docs:
             continue
