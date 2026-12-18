@@ -9,6 +9,22 @@ _SUPPORTED_INDEXER_TOPK = (3072, 4096, 5120, 6144, 7168, 8192)
 _INDEXER_LOSS_EPS = 1.0e-10
 
 
+def has_sparse_indexer_loss():
+    """Check both primitives required by the split KL path."""
+    try:
+        import cann_ops_transformer
+    except (ImportError, OSError):
+        return False
+
+    return all(
+        callable(getattr(cann_ops_transformer, name, None))
+        for name in (
+            "sparse_lightning_indexer_kl_loss_grad_metadata",
+            "sparse_lightning_indexer_kl_loss_grad",
+        )
+    )
+
+
 def dsa_prepare_absorbed_inputs(
     query, key, kv_compressed, weight, qk_head_dim, v_head_dim, rope_dim, kv_lora_rank,
 ):
@@ -84,7 +100,7 @@ def dsa_qk_topk(*, q, k, weights, index_topk, starts, ends, use_relu=True, cp_si
         q, k, weights, starts, ends, index_topk, use_relu, cp_size
     ):
         return None
-    from transformer_engine.plugin.core.manager import get_default_manager
+    import torch_npu
 
     rows, batch, _, _ = q.shape
     key_rows = k.size(0)
@@ -93,11 +109,9 @@ def dsa_qk_topk(*, q, k, weights, index_topk, starts, ends, use_relu=True, cp_si
     if spans is None:
         return None
     indices = torch.full((batch, rows, count), -1, dtype=torch.int32, device=q.device)
-    manager = get_default_manager()
     for batch_index in range(batch):
         for segment, prefix in spans:
-            selected, _ = manager.call(
-                "lightning_indexer",
+            selected, _ = torch_npu.npu_lightning_indexer(
                 q[segment, batch_index].contiguous()[None],
                 k[:prefix, batch_index].contiguous()[None, :, None],
                 weights[segment, batch_index].contiguous()[None],
@@ -173,10 +187,9 @@ def _sparse_attention_inputs(query, key, indices):
 
 
 def _sparse_attention_forward(q, kv, q_rope, k_rope, indices, ends, kv_ends, scale):
-    from transformer_engine.plugin.core.manager import get_default_manager
+    import torch_npu
 
-    return get_default_manager().call(
-        "sparse_flash_attention",
+    return torch_npu.npu_sparse_flash_attention(
         q,
         kv,
         kv,
@@ -210,13 +223,12 @@ class _NpuSparseAttention(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_output, _grad_max, _grad_sum):
-        from transformer_engine.plugin.core.manager import get_default_manager
+        import torch_npu
 
         if grad_output is None:
             return (None,) * 8
         q, kv, q_rope, k_rope, indices, ends, kv_ends, out, softmax_max, softmax_sum = ctx.saved_tensors
-        dq, dk, dv, dqr, dkr = get_default_manager().call(
-            "sparse_flash_attention_grad",
+        dq, dk, dv, dqr, dkr = torch_npu.npu_sparse_flash_attention_grad(
             q,
             kv,
             kv,
@@ -267,14 +279,9 @@ def _supports_native_indexer_loss(query, q_indexer, weights, indices):
     ):
         return False
 
-    from transformer_engine.plugin.core.manager import get_default_manager
+    import torch_npu
 
-    manager = get_default_manager()
-    try:
-        manager.resolve("sparse_lightning_indexer_grad_kl_loss")
-    except RuntimeError:
-        return False
-    return True
+    return callable(getattr(torch_npu, "npu_sparse_lightning_indexer_grad_kl_loss", None))
 
 
 class _NpuNativeIndexerKLLoss(torch.autograd.Function):
@@ -282,11 +289,10 @@ class _NpuNativeIndexerKLLoss(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, q, k, weights, attention_inputs, stats, sequence_ends, scale, loss_scale):
-        from transformer_engine.plugin.core.manager import get_default_manager
+        import torch_npu
 
         query, key, query_rope, key_rope, indices, _, _ = attention_inputs
-        dq, dk, dw, loss = get_default_manager().call(
-            "sparse_lightning_indexer_grad_kl_loss",
+        dq, dk, dw, loss = torch_npu.npu_sparse_lightning_indexer_grad_kl_loss(
             query,
             key,
             q,
@@ -349,10 +355,9 @@ class _NpuSparseIndexerKLLoss(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, query, key, weights, indices, target, metadata, cu_q, cu_k, grad_scale):
-        from transformer_engine.plugin.core.manager import get_default_manager
+        import cann_ops_transformer
 
-        dq, dk, dw, probability = get_default_manager().call(
-            "sparse_lightning_indexer_kl_loss_grad",
+        dq, dk, dw, probability = cann_ops_transformer.sparse_lightning_indexer_kl_loss_grad(
             query,
             key,
             weights,
@@ -400,7 +405,7 @@ def _run_sparse_indexer_loss(
     loss_coeff,
     calculate_per_token_loss,
 ):
-    from transformer_engine.plugin.core.manager import get_default_manager
+    import cann_ops_transformer
 
     seq_len, batch, num_heads, head_dim = q.shape
     topk = topk_indices.size(-1)
@@ -412,9 +417,7 @@ def _run_sparse_indexer_loss(
 
     batch_offsets = torch.arange(batch + 1, device=q.device, dtype=torch.int32)
     cu_q, cu_k = batch_offsets * seq_len, batch_offsets * k.size(0)
-    manager = get_default_manager()
-    metadata = manager.call(
-        "sparse_lightning_indexer_kl_loss_grad_metadata",
+    metadata = cann_ops_transformer.sparse_lightning_indexer_kl_loss_grad_metadata(
         num_heads,
         1,
         head_dim,
@@ -621,6 +624,8 @@ def dsa_attention(
             softmax_scale, loss_coeff, calculate_per_token_loss,
         )
     elif loss_coeff > 0:
+        if not has_sparse_indexer_loss():
+            return None
         spans = _causal_spans(starts, ends, key.size(0), cp_size)
         indexer_loss = _indexer_loss_for_spans(
             q_indexer, k_indexer, indexer_weights, query, key, topk_indices, spans,

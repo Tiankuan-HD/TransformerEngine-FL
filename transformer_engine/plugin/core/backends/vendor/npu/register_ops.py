@@ -381,89 +381,21 @@ def register_builtins(registry) -> None:
 
     import torch_npu
 
-    if hasattr(torch_npu, "npu_lightning_indexer"):
-        impls.append(
-            OpImpl(
-                op_name="lightning_indexer",
-                impl_id="vendor.npu",
-                kind=BackendImplKind.VENDOR,
-                fn=_bind_is_available(torch_npu.npu_lightning_indexer, is_avail),
-                vendor="NPU",
-                priority=100,
-                allow_fallback=False,
-            )
-        )
-
-    if hasattr(torch_npu, "npu_sparse_flash_attention"):
-        impls.append(
-            OpImpl(
-                op_name="sparse_flash_attention",
-                impl_id="vendor.npu",
-                kind=BackendImplKind.VENDOR,
-                fn=_bind_is_available(torch_npu.npu_sparse_flash_attention, is_avail),
-                vendor="NPU",
-                priority=100,
-                allow_fallback=False,
-            )
-        )
-
-    if hasattr(torch_npu, "npu_sparse_flash_attention_grad"):
-        impls.append(
-            OpImpl(
-                op_name="sparse_flash_attention_grad",
-                impl_id="vendor.npu",
-                kind=BackendImplKind.VENDOR,
-                fn=_bind_is_available(torch_npu.npu_sparse_flash_attention_grad, is_avail),
-                vendor="NPU",
-                priority=100,
-                allow_fallback=False,
-            )
-        )
-
-    if hasattr(torch_npu, "npu_sparse_lightning_indexer_grad_kl_loss"):
-        impls.append(
-            OpImpl(
-                op_name="sparse_lightning_indexer_grad_kl_loss",
-                impl_id="vendor.npu",
-                kind=BackendImplKind.VENDOR,
-                fn=_bind_is_available(torch_npu.npu_sparse_lightning_indexer_grad_kl_loss, is_avail),
-                vendor="NPU",
-                priority=100,
-                allow_fallback=False,
-            )
-        )
-
-    kl_ops = (
-        "sparse_lightning_indexer_kl_loss_grad_metadata",
-        "sparse_lightning_indexer_kl_loss_grad",
+    # Megatron dispatches once per DSA entry point. The NPU backend calls
+    # its native primitives directly, including during autograd backward.
+    required = (
+        "npu_lightning_indexer",
+        "npu_sparse_flash_attention",
+        "npu_sparse_flash_attention_grad",
     )
-    if npu.has_mla_ops():
-        import cann_ops_transformer
-
-        for name in kl_ops:
-            if callable(getattr(cann_ops_transformer, name, None)):
-                impls.append(
-                    OpImpl(
-                        op_name=name,
-                        impl_id="vendor.npu",
-                        kind=BackendImplKind.VENDOR,
-                        fn=_bind_is_available(getattr(npu, name), is_avail),
-                        vendor="NPU",
-                        priority=100,
-                        allow_fallback=False,
-                    )
-                )
-
-    # Validate dependencies here so the model only needs the composite interfaces.
-    registered = {impl.op_name for impl in impls}
-    if {"lightning_indexer", "sparse_flash_attention", "sparse_flash_attention_grad"} <= registered:
+    if all(callable(getattr(torch_npu, name, None)) for name in required):
         dsa_ops = [
             dsa.dsa_prepare_absorbed_inputs,
             dsa.dsa_qk_topk,
             dsa.dsa_absorbed_sparse_attention,
             dsa.dsa_attention,
         ]
-        if registered.issuperset(kl_ops):
+        if dsa.has_sparse_indexer_loss():
             dsa_ops.append(dsa.dsa_qk_topk_with_loss)
         for fn in dsa_ops:
             impls.append(
