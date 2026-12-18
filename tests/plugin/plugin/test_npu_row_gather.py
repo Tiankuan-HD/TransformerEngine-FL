@@ -26,8 +26,9 @@ from transformer_engine.plugin.core.backends.vendor.npu.triton_permutation_kerne
 
 
 @pytest.mark.parametrize("with_probs", [False, True])
-def test_dense_row_scatter_public_api(monkeypatch, with_probs):
-    tokens, experts, routes, hidden = 1025, 19, 4, 2048
+@pytest.mark.parametrize("hidden", [2048, 4096])
+def test_dense_row_scatter_public_api(monkeypatch, with_probs, hidden):
+    tokens, experts, routes = 1025, 19, 4
     routing = np.zeros((tokens, experts), dtype=np.bool_)
     rows = np.arange(tokens)[:, None]
     routing[rows, (rows * 3 + np.arange(routes)) % experts] = True

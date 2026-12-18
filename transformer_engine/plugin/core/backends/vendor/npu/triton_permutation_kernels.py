@@ -610,11 +610,11 @@ def _scatter_mask_map_rows(
     stride_map_token,
     stride_map_slot,
     EXPERTS: tl.constexpr,
+    HIDDEN: tl.constexpr,
     PACKED: tl.constexpr,
     WITH_PROBS: tl.constexpr,
 ):
     # A scalar destination keeps each store contiguous across the hidden axis.
-    HIDDEN: tl.constexpr = 2048
     cols = tl.arange(0, HIDDEN)
     for token in range(tl.program_id(0), num_tokens, tl.num_programs(0)):
         if PACKED:

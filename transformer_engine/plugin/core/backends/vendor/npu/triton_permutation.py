@@ -221,7 +221,7 @@ def permute_with_mask_map(
     if (
         pad_offsets is None
         and scale is None
-        and hidden_size == 2048
+        and hidden_size in (2048, 4096)
         and num_out_tokens >= 4096
         and _supports_row_tiles(inp, num_tokens, hidden_size)
         and inp.dtype in (torch.float16, torch.bfloat16)
@@ -242,6 +242,7 @@ def permute_with_mask_map(
             row_id_map.stride(0),
             row_id_map.stride(1),
             EXPERTS=num_experts,
+            HIDDEN=hidden_size,
             PACKED=False,
             WITH_PROBS=probs is not None,
         )
