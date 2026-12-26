@@ -207,15 +207,18 @@ def _profile_limits(path, key):
         for k in ("dispatch_bytes", "combine_bytes", "max_aligned_rows")
     ):
         return None, "missing_payload_budget"
-    return Mc2Limits(
-        dispatch_bytes=budgets["dispatch_bytes"],
-        combine_bytes=budgets["combine_bytes"],
-        max_aligned_rows=budgets["max_aligned_rows"],
-        zero_split=checks["zero_split"],
-        empty_expert=checks["empty_expert"],
-        source=path,
-        stack_id=_stack_id(key),
-    ), ""
+    return (
+        Mc2Limits(
+            dispatch_bytes=budgets["dispatch_bytes"],
+            combine_bytes=budgets["combine_bytes"],
+            max_aligned_rows=budgets["max_aligned_rows"],
+            zero_split=checks["zero_split"],
+            empty_expert=checks["empty_expert"],
+            source=path,
+            stack_id=_stack_id(key),
+        ),
+        "",
+    )
 
 
 def _native_limits(config, key, extension, backend):

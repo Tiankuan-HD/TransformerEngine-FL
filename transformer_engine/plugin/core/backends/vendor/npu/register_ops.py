@@ -57,7 +57,6 @@ def register_builtins(registry) -> None:
 
     def bind_moe_group(fn):
         wrapped = _bind_is_available(fn, is_moe_available)
-        wrapped._supports_group = supports_moe_group
         wrapped._moe_backend = moe_backend
         return wrapped
 
