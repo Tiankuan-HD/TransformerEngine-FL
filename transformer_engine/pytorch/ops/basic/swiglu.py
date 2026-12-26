@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 from collections.abc import Iterable
+import math
 from typing import Any, Optional
 
 import torch
@@ -14,9 +15,9 @@ from transformer_engine import te_device_type
 from ...constants import DType
 from ...cpu_offload import is_cpu_offload_enabled, mark_activation_offload
 from ...tensor import Float8CurrentScalingQuantizer, Quantizer
-from ...utils import clear_tensor_data
+from ...utils import clear_tensor_data, deinterleave_glu_tensor, interleave_glu_tensor
 from ..op import BasicOperation, OperationContext
-from .._common import maybe_dequantize
+from .._common import maybe_dequantize, scaled_swiglu_backward, scaled_swiglu_forward
 
 __all__ = ["SwiGLU", "ClampedSwiGLU", "ScaledSwiGLU", "ScaledClampedQGeGLU"]
 
@@ -555,8 +556,75 @@ class ScaledSwiGLU(_ScaledGLU):
     activation_recompute_in_mlp : bool, default = ``False``
         Enable fused grouped MLP kernels to recompute activation outputs
         during backward when supported instead of saving them.
+    clamp_value : float, optional
+        Upper bound for the gate and symmetric bound for the linear half.
+        Clamping and SiLU are evaluated in FP32 before rounding to the input dtype.
+    preserve_fp32_scales : bool, default = ``False``
+        Multiply the rounded activation by FP32 routing weights and round
+        back to the input dtype. Compute scale gradients in FP32.
 
     """
+
+    def __init__(
+        self,
+        glu_interleave_size: Optional[int] = None,
+        *,
+        activation_recompute_in_mlp: bool = False,
+        clamp_value: Optional[float] = None,
+        preserve_fp32_scales: bool = False,
+    ) -> None:
+        super().__init__(
+            glu_interleave_size, activation_recompute_in_mlp=activation_recompute_in_mlp
+        )
+        if clamp_value is not None and (not math.isfinite(clamp_value) or clamp_value <= 0):
+            raise ValueError("clamp_value must be finite and positive")
+        self.clamp_value = clamp_value
+        self.preserve_fp32_scales = preserve_fp32_scales
+
+    def fuser_forward(self, basic_op_ctxs, input_, *, basic_op_extra_inputs, **kwargs):
+        if not self.preserve_fp32_scales and self.clamp_value is None:
+            return super().fuser_forward(
+                basic_op_ctxs, input_, basic_op_extra_inputs=basic_op_extra_inputs, **kwargs
+            )
+        if self.activation_recompute_in_mlp:
+            raise RuntimeError("Activation recomputation is not supported for scaled EP SwiGLU")
+
+        # The EP reference computes the activation in FP32 and rounds before
+        # scaling. The default scaled GLU path keeps its original TE kernels.
+        (prob,) = basic_op_extra_inputs[0]
+        dtype = input_.dtype
+        if not self.preserve_fp32_scales and torch.is_autocast_enabled():
+            dtype = torch.get_autocast_dtype(te_device_type())
+        if self.preserve_fp32_scales and (
+            dtype not in (torch.float16, torch.bfloat16) or prob.dtype != torch.float32
+        ):
+            raise ValueError("EP SwiGLU requires BF16/FP16 inputs and FP32 routing weights")
+        x = maybe_dequantize(input_, dtype)
+        scales = maybe_dequantize(prob, torch.float32 if self.preserve_fp32_scales else dtype)
+        if x.shape[-1] % 2 or scales.shape != x.shape[:-1]:
+            raise ValueError("ScaledSwiGLU expects two equal halves and one scale per row")
+        if self.glu_interleave_size is not None:
+            x = deinterleave_glu_tensor(x.movedim(-1, 0), self.glu_interleave_size).movedim(0, -1)
+        ctx = basic_op_ctxs[0]
+        if ctx.requires_grad:
+            if is_cpu_offload_enabled():
+                mark_activation_offload(x)
+            ctx.extra_input_requires_grad = prob.requires_grad
+            ctx.save_for_backward(x, scales)
+        return scaled_swiglu_forward(x, scales, self.clamp_value), [()]
+
+    def fuser_backward(self, basic_op_ctxs, grad_output, **kwargs):
+        if not self.preserve_fp32_scales and self.clamp_value is None:
+            return super().fuser_backward(basic_op_ctxs, grad_output, **kwargs)
+
+        ctx = basic_op_ctxs[0]
+        x, scales = ctx.saved_tensors
+        dx, dp = scaled_swiglu_backward(
+            maybe_dequantize(grad_output, x.dtype), x, scales, self.clamp_value
+        )
+        if self.glu_interleave_size is not None:
+            dx = interleave_glu_tensor(dx.movedim(-1, 0), self.glu_interleave_size).movedim(0, -1)
+        return dx, [()], [(dp if ctx.extra_input_requires_grad else None,)]
 
     def _glu_forward(self, swiglu_in: torch.Tensor) -> torch.Tensor:
         return tex.swiglu(swiglu_in, None)
