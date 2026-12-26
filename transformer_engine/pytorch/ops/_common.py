@@ -36,6 +36,57 @@ def maybe_dequantize(
     return tensor
 
 
+def _swiglu_components(
+    x: torch.Tensor, clamp_value: Optional[float]
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Split the gate and linear halves, applying the asymmetric clamp in FP32."""
+    gate, up = x.float().chunk(2, dim=-1)
+    if clamp_value is not None:
+        gate = gate.clamp_max(clamp_value)
+        up = up.clamp(-clamp_value, clamp_value)
+    return gate, up
+
+
+def scaled_swiglu_forward(
+    x: torch.Tensor, scales: torch.Tensor, clamp_value: Optional[float]
+) -> torch.Tensor:
+    """SwiGLU shared by the basic op and expert-parallel kernels.
+
+    Round the activation to the input dtype before applying the routing weights.
+    """
+    gate, up = _swiglu_components(x, clamp_value)
+    activation = (torch.nn.functional.silu(gate) * up).to(x.dtype)
+    return (activation * scales.unsqueeze(-1)).to(x.dtype)
+
+
+def scaled_swiglu_backward(
+    grad_output: torch.Tensor,
+    x: torch.Tensor,
+    scales: torch.Tensor,
+    clamp_value: Optional[float],
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute the input and per-row scale gradients without rounding the scaled grad."""
+    gate, up = _swiglu_components(x, clamp_value)
+    silu = torch.nn.functional.silu(gate)
+    grad_output = grad_output.float()
+    # Scale gradients use the rounded activation from the forward pass.
+    grad_scales = (grad_output * (silu * up).to(x.dtype)).sum(dim=-1)
+    grad = grad_output * scales.unsqueeze(-1)
+    # Release full-size FP32 intermediates before constructing the derivative
+    # and the clamp masks. Each can be hundreds of MiB for expert batches.
+    del grad_output
+    grad_up = grad * silu
+    del silu
+    sigmoid = gate.sigmoid()
+    grad_gate = grad * sigmoid * (1 + gate * (1 - sigmoid)) * up
+    del sigmoid, gate, up, grad
+    if clamp_value is not None:
+        raw_gate, raw_up = x.chunk(2, dim=-1)
+        grad_gate.mul_(raw_gate.float() <= clamp_value)
+        grad_up.mul_(raw_up.float().abs() <= clamp_value)
+    return torch.cat((grad_gate.to(x.dtype), grad_up.to(x.dtype)), dim=-1), grad_scales
+
+
 def maybe_autocast_dtype(
     *,
     device_type: str = "cuda",

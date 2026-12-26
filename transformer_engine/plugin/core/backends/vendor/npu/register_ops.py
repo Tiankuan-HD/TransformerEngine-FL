@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import functools
 
-from transformer_engine.plugin.core.types import OpImpl, BackendImplKind
+from transformer_engine.plugin.core.types import BackendImplKind, OpImpl
 
 
 def _bind_is_available(fn, is_available_fn):
@@ -41,13 +41,22 @@ def register_builtins(registry) -> None:
     if not backend.is_available():
         return
 
-    from . import triton_router
+    from transformer_engine.plugin.core.moe import MoeBackend
+
+    from . import moe_capabilities, moe_overlap, triton_router
+
+    moe_backend = MoeBackend(
+        device_type="npu",
+        enabled=moe_capabilities.enabled,
+        supports_group=supports_moe_group,
+        local_capabilities=moe_capabilities.local_capabilities,
+    )
 
     is_avail = backend.is_available
 
     def bind_moe_group(fn):
         wrapped = _bind_is_available(fn, is_moe_available)
-        wrapped._supports_group = supports_moe_group
+        wrapped._moe_backend = moe_backend
         return wrapped
 
     impls = [
@@ -329,21 +338,53 @@ def register_builtins(registry) -> None:
             vendor="NPU",
             priority=100,
         ),
+        # ===================== MoE EP overlap =====================
+        # Once EP communication starts, no rank may retry a failed operation
+        # using a different backend.
         OpImpl(
-            op_name="moe_alltoallv_grouped_matmul",
+            op_name="ep_prepare",
             impl_id="vendor.npu",
             kind=BackendImplKind.VENDOR,
-            fn=bind_moe_group(backend.alltoallv_grouped_matmul),
+            fn=bind_moe_group(moe_overlap.ep_prepare),
             vendor="NPU",
             priority=100,
+            allow_fallback=False,
         ),
         OpImpl(
-            op_name="moe_grouped_matmul_alltoallv",
+            op_name="ep_dispatch_gemm_fwd",
             impl_id="vendor.npu",
             kind=BackendImplKind.VENDOR,
-            fn=bind_moe_group(backend.grouped_matmul_alltoallv),
+            fn=bind_moe_group(moe_overlap.ep_dispatch_gemm_fwd),
             vendor="NPU",
             priority=100,
+            allow_fallback=False,
+        ),
+        OpImpl(
+            op_name="ep_combine_gemm_fwd",
+            impl_id="vendor.npu",
+            kind=BackendImplKind.VENDOR,
+            fn=bind_moe_group(moe_overlap.ep_combine_gemm_fwd),
+            vendor="NPU",
+            priority=100,
+            allow_fallback=False,
+        ),
+        OpImpl(
+            op_name="ep_combine_gemm_bwd",
+            impl_id="vendor.npu",
+            kind=BackendImplKind.VENDOR,
+            fn=bind_moe_group(moe_overlap.ep_combine_gemm_bwd),
+            vendor="NPU",
+            priority=100,
+            allow_fallback=False,
+        ),
+        OpImpl(
+            op_name="ep_dispatch_gemm_bwd",
+            impl_id="vendor.npu",
+            kind=BackendImplKind.VENDOR,
+            fn=bind_moe_group(moe_overlap.ep_dispatch_gemm_bwd),
+            vendor="NPU",
+            priority=100,
+            allow_fallback=False,
         ),
     ]
 

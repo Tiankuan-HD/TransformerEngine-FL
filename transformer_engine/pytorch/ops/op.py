@@ -84,11 +84,11 @@ class FusibleOperation(torch.nn.Module, metaclass=abc.ABCMeta):
         basic_op_ctxs: list[OperationContext],
         input_: torch.Tensor,
         *,
-        basic_op_extra_inputs: list[tuple[torch.Tensor, ...]],
+        basic_op_extra_inputs: list[tuple[Optional[torch.Tensor], ...]],
         prev_op_grad_output_quantizer: Optional[Quantizer],
         next_op_input_quantizer: Optional[Quantizer],
         basic_op_kwargs: list[dict[str, Any]],
-    ) -> tuple[torch.Tensor, Iterable[Iterable[torch.Tensor]]]:
+    ) -> tuple[torch.Tensor, Iterable[Iterable[Optional[torch.Tensor]]]]:
         """Forward pass
 
         This op is either a basic op or the fusion of basic ops, so
@@ -103,8 +103,10 @@ class FusibleOperation(torch.nn.Module, metaclass=abc.ABCMeta):
             Contexts for basic operations
         input_: torch.Tensor
             Input tensor
-        basic_op_extra_inputs: list of torch.Tensor
-            Extra tensor inputs to basic operations
+        basic_op_extra_inputs: list of tuples of optional torch.Tensor
+            One slot per extra input of each basic operation. A channel
+            produced within this fusion is wired internally and receives
+            a ``None`` placeholder.
         prev_op_grad_output_quantizer: Quantizer, optional
             The grad_output_quantizer of the preceeding operation
         next_op_input_quantizer: Quantizer, optional
@@ -117,8 +119,9 @@ class FusibleOperation(torch.nn.Module, metaclass=abc.ABCMeta):
         -------
         torch.Tensor:
             Output tensor.
-        Iterable of torch.Tensor:
-            Extra tensor outputs from basic operations.
+        Iterable of iterables of optional torch.Tensor:
+            Extra tensor outputs from basic operations. A fusion may return
+            ``None`` for a hidden channel consumed only within the fusion.
 
         """
         raise NotImplementedError(
@@ -130,7 +133,7 @@ class FusibleOperation(torch.nn.Module, metaclass=abc.ABCMeta):
         basic_op_ctxs: list[OperationContext],
         grad_output: torch.Tensor,
         *,
-        basic_op_grad_extra_outputs: list[tuple[torch.Tensor, ...]],
+        basic_op_grad_extra_outputs: list[tuple[Optional[torch.Tensor], ...]],
     ) -> tuple[
         torch.Tensor,
         Iterable[Iterable[Optional[torch.Tensor]]],
@@ -150,9 +153,9 @@ class FusibleOperation(torch.nn.Module, metaclass=abc.ABCMeta):
             Contexts for basic operations
         grad_output: torch.Tensor
             Loss gradient w.r.t. operation output
-        basic_op_grad_extra_outputs: list of tuple of torch.Tensor
-            Loss gradients w.r.t. extra tensor outputs from basic
-            operations.
+        basic_op_grad_extra_outputs: list of tuples of optional torch.Tensor
+            Loss gradients for extra outputs, accumulated from the caller
+            and consumers outside this fusion. Missing gradients are ``None``.
 
         Returns
         -------
@@ -160,9 +163,9 @@ class FusibleOperation(torch.nn.Module, metaclass=abc.ABCMeta):
             Loss gradient w.r.t. operation input
         Iterable of iterable of torch.Tensor:
             Loss gradients w.r.t. parameters for basic operations
-        Iterable of iterable of torch.Tensor:
-            Loss gradients w.r.t. extra tensor inputs to basic
-            operations
+        Iterable of iterables of optional torch.Tensor:
+            Loss gradients for each extra input. A fusion handles gradients
+            of its internal channels itself and returns ``None`` in those slots.
 
         """
         raise NotImplementedError(
@@ -186,9 +189,90 @@ class BasicOperation(FusibleOperation, metaclass=abc.ABCMeta):
     def __init__(self) -> None:
         super().__init__()
 
+        # Optional names for extra-tensor channels internal to an OperationFuser.
+        # Unbound slots remain public inputs/outputs, preserving the original API.
+        self._extra_input_channels: list[Optional[str]] = [None] * self.num_extra_inputs
+        self._extra_output_channels: list[Optional[str]] = [None] * self.num_extra_outputs
+        self._extra_output_to_caller: list[bool] = [True] * self.num_extra_outputs
+        # Channel routing is captured by an OperationFuser when it is
+        # constructed (including the transient fuser created by a
+        # standalone op(x) call), so it is frozen once that happens.
+        self._extra_tensor_channels_locked: bool = False
+
         # Objects for quantization
         self._fp8_metas: Optional[dict[str, dict[str, Any]]] = None
         self._quantizers: Optional[dict[str, list[Quantizer]]] = None
+
+    def _lock_extra_tensor_channels(self) -> None:
+        """Freeze channel routing after an OperationFuser has captured it."""
+        self._extra_tensor_channels_locked = True
+
+    def _check_extra_tensor_channels_unlocked(self) -> None:
+        """Reject channel rebinding after an OperationFuser has captured it."""
+        if self._extra_tensor_channels_locked:
+            raise RuntimeError(
+                f"Cannot change extra tensor channels of {type(self).__name__} because an "
+                "OperationFuser has already captured its channel routing. Construct new "
+                "operations, bind their channels, and build a new OperationFuser or Sequential."
+            )
+
+    def set_extra_input_channel(self, index: int, channel: Optional[str]) -> BasicOperation:
+        """Bind an extra input slot to an internal fuser channel.
+
+        A bound slot receives the matching extra output from an earlier
+        operation in the same fuser instead of consuming a public extra input.
+        Passing ``None`` removes the binding.
+
+        Channels must be bound before any ``OperationFuser`` captures
+        them. This happens when constructing an ``OperationFuser`` or first
+        running a ``Sequential``, and also calling the op directly (``op(x)``),
+        which builds a transient fuser and locks channels permanently.
+        """
+        if not 0 <= index < self.num_extra_inputs:
+            raise IndexError(
+                f"Extra input index {index} is out of range for "
+                f"{type(self).__name__} with {self.num_extra_inputs} extra inputs"
+            )
+        if channel is not None and (not isinstance(channel, str) or not channel):
+            raise ValueError("Extra input channel must be a non-empty string or None")
+        self._check_extra_tensor_channels_unlocked()
+        self._extra_input_channels[index] = channel
+        return self
+
+    def set_extra_output_channel(
+        self,
+        index: int,
+        channel: Optional[str],
+        *,
+        output_to_caller: bool = True,
+    ) -> BasicOperation:
+        """Bind an extra output slot to an internal fuser channel.
+
+        A bound slot can feed one or more later operations. By default, the
+        output is also returned to the caller. Set ``output_to_caller=False``
+        to keep it internal to the fuser. Passing ``channel=None`` removes the
+        binding and restores the output as public.
+
+        Channels must be bound before any ``OperationFuser`` captures
+        them. This happens when constructing an ``OperationFuser`` or first
+        running a ``Sequential``, and also calling the op directly (``op(x)``),
+        which builds a transient fuser and locks channels permanently.
+        """
+        if not 0 <= index < self.num_extra_outputs:
+            raise IndexError(
+                f"Extra output index {index} is out of range for "
+                f"{type(self).__name__} with {self.num_extra_outputs} extra outputs"
+            )
+        if channel is not None and (not isinstance(channel, str) or not channel):
+            raise ValueError("Extra output channel must be a non-empty string or None")
+        if not isinstance(output_to_caller, bool):
+            raise TypeError("output_to_caller must be a bool")
+        if channel is None:
+            output_to_caller = True
+        self._check_extra_tensor_channels_unlocked()
+        self._extra_output_channels[index] = channel
+        self._extra_output_to_caller[index] = output_to_caller
+        return self
 
     @property
     def is_fused_op(self) -> bool:
