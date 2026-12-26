@@ -34,7 +34,6 @@ def register_builtins(registry) -> None:
     Args:
         registry: Registry to register into
     """
-    from . import npu
     from .npu import NPUBackend, is_moe_available, supports_moe_group
 
     backend = NPUBackend()
@@ -53,14 +52,6 @@ def register_builtins(registry) -> None:
 
     impls = [
         OpImpl(
-            op_name="hadamard_transform",
-            impl_id="vendor.npu",
-            kind=BackendImplKind.VENDOR,
-            fn=_bind_is_available(backend.hadamard_transform, is_avail),
-            vendor="NPU",
-            priority=100,
-        ),
-        OpImpl(
             op_name="sequence_parallel_linear",
             impl_id="vendor.npu",
             kind=BackendImplKind.VENDOR,
@@ -75,30 +66,6 @@ def register_builtins(registry) -> None:
             impl_id="vendor.npu",
             kind=BackendImplKind.VENDOR,
             fn=_bind_is_available(backend.get_flash_attention_class, is_avail),
-            vendor="NPU",
-            priority=100,
-        ),
-        OpImpl(
-            op_name="packed_csa_attention",
-            impl_id="vendor.npu",
-            kind=BackendImplKind.VENDOR,
-            fn=_bind_is_available(npu.packed_csa_attention, is_avail),
-            vendor="NPU",
-            priority=100,
-        ),
-        OpImpl(
-            op_name="packed_csa_indexer_topk",
-            impl_id="vendor.npu",
-            kind=BackendImplKind.VENDOR,
-            fn=_bind_is_available(npu.packed_csa_indexer_topk, is_avail),
-            vendor="NPU",
-            priority=100,
-        ),
-        OpImpl(
-            op_name="packed_csa_attention_with_loss",
-            impl_id="vendor.npu",
-            kind=BackendImplKind.VENDOR,
-            fn=_bind_is_available(npu.packed_csa_attention_with_loss, is_avail),
             vendor="NPU",
             priority=100,
         ),
@@ -117,14 +84,6 @@ def register_builtins(registry) -> None:
             impl_id="vendor.npu",
             kind=BackendImplKind.VENDOR,
             fn=_bind_is_available(backend.layernorm_bwd, is_avail),
-            vendor="NPU",
-            priority=100,
-        ),
-        OpImpl(
-            op_name="mla_interleaved_rope",
-            impl_id="vendor.npu",
-            kind=BackendImplKind.VENDOR,
-            fn=_bind_is_available(backend.mla_interleaved_rope, is_avail),
             vendor="NPU",
             priority=100,
         ),
