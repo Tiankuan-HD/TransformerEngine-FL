@@ -10,7 +10,7 @@ TE's own.
 
 Hand-maintained because there is no module boundary to swap wholesale, unlike
 the tex operators (taken over by replacing ``transformer_engine_torch`` in
-``sys.modules``). These are plain functions across five modules, mixed with
+``sys.modules``). These are plain functions across multiple modules, mixed with
 ``@triton.jit`` kernels, imported names, and a public function that is not an
 operator.
 
@@ -46,6 +46,7 @@ TARGET_APIS = MappingProxyType(
             "compute_grouped_dbias",
             "compute_grouped_dbias_dscales",
         ),
+        f"{_TARGET_PREFIX}mla_rope": ("mla_interleaved_rope",),
         f"{_TARGET_PREFIX}mhc": (
             "mhc_fused_sinkhorn",
             "mhc_fused_scale",

@@ -104,6 +104,94 @@ class TestNPUFlashAttentionValidation:
             fa.forward(q, q, q, qkv_layout="bshd_bshd_bshd", cp_group="group")
 
 
+@requires_npu
+@pytest.mark.parametrize("rows,trainable", [(3, False), (1, False), (3, True)])
+def test_mla_interleaved_rope_matches_native(rows, trainable):
+    from transformer_engine.plugin.core.manager import get_default_manager
+    from transformer_engine.plugin.core.policy import with_preference
+    from transformer_engine.pytorch.triton.mla_rope import mla_interleaved_rope
+
+    x = torch.randn(1, 3, 1, 128, device="npu", dtype=torch.bfloat16, requires_grad=True)
+    cos = torch.randn(1, rows, 1, 64, device=x.device, dtype=x.dtype, requires_grad=trainable)
+    sin = torch.randn_like(cos, requires_grad=trainable)
+    grad = torch.randn_like(x)
+    inputs = (x, cos, sin) if trainable else (x,)
+    manager = get_default_manager()
+    op = "triton_mla_interleaved_rope"
+    with with_preference("vendor"):
+        actual = mla_interleaved_rope(x, cos, sin)
+        assert manager.get_selected_impl_id(op) == "vendor.npu"
+    with with_preference("reference"):
+        expected = mla_interleaved_rope(x, cos, sin)
+        assert manager.get_selected_impl_id(op) == "te.native"
+
+    torch.testing.assert_close(actual, expected)
+    actual_grads = torch.autograd.grad(actual, inputs, grad)
+    expected_grads = torch.autograd.grad(expected, inputs, grad)
+    torch.testing.assert_close(actual_grads, expected_grads)
+
+
+@requires_npu
+@pytest.mark.parametrize("packed,width", [(False, 64), (True, 64), (True, 1024)])
+def test_dsa_rope_forward_backward(monkeypatch, packed, width):
+    """Check the TE entry point on batched queries and packed, padded keys."""
+    from transformer_engine.pytorch.attention import rope
+
+    torch.manual_seed(23)
+    shape = (9, 1, 16 + width) if packed else (2, 5, 3, 16 + width)
+    x = torch.randn(shape, device="npu", dtype=torch.bfloat16, requires_grad=True)
+    angles = torch.randn(1, 5, 1, width // 2, device=x.device)
+    angles = angles.repeat_interleave(2, dim=-1)
+    cos, sin = angles.cos().to(x.dtype), angles.sin().to(x.dtype)
+    cu = torch.tensor([0, 3, 8], device=x.device, dtype=torch.int32) if packed else None
+    ref = x.detach().clone().requires_grad_()
+    monkeypatch.setattr(
+        rope, "apply_dsa_rope_eager", lambda *_: pytest.fail("TE bypassed the MLA RoPE backend")
+    )
+    output = rope.apply_dsa_rope(x, cos, sin, cu)
+    if packed:
+        positions = torch.tensor([0, 1, 2, 0, 1, 2, 3, 4, 0], device=x.device)
+        cos, sin = cos[0, positions], sin[0, positions]
+    tail = ref[..., 16:].float()
+    pair = torch.stack((-tail[..., 1::2], tail[..., 0::2]), dim=-1).flatten(-2)
+    expected = torch.cat((ref[..., :16], (tail * cos + pair * sin).to(x.dtype)), dim=-1)
+    dy = torch.randn_like(x)
+    (wanted,) = torch.autograd.grad(expected, ref, dy)
+    (actual,) = torch.autograd.grad(output, x, dy)
+    torch.testing.assert_close(x, ref, rtol=0, atol=0)
+    torch.testing.assert_close(output, expected, rtol=0, atol=0)
+    torch.testing.assert_close(actual, wanted, rtol=0, atol=0)
+
+
+@requires_npu
+@pytest.mark.parametrize("inverse", [False, True])
+@pytest.mark.parametrize("heads,width", [(1, 32), (5, 128), (3, 896)])
+def test_triton_mla_interleaved_rope_forward_backward(heads, width, inverse):
+    """Shared KV and multi-head MLA rotate without overwriting saved tensors."""
+    from transformer_engine.pytorch.triton.mla_rope import mla_interleaved_rope
+
+    torch.manual_seed(13)
+    rows = 11
+    x = torch.randn(rows, heads, width, device="npu", dtype=torch.bfloat16, requires_grad=True)
+    angle = torch.randn(rows, 1, width // 2, device=x.device)
+    c, s = (t.to(x.dtype) for t in (angle.cos(), angle.sin()))
+    original = x.detach().clone()
+    ref = original.clone().requires_grad_()
+    a, b = ref.float().unflatten(-1, (-1, 2)).unbind(-1)
+    sine = -s if inverse else s
+    expected = torch.stack((a * c - b * sine, b * c + a * sine), dim=-1).reshape_as(ref)
+    tables = [t.repeat_interleave(2, dim=-1) for t in (c, sine)]
+    output = mla_interleaved_rope(x, *tables)
+    dy = torch.randn_like(x)
+    original_dy = dy.clone()
+    (wanted,) = torch.autograd.grad(expected.to(x.dtype), ref, original_dy)
+    (actual,) = torch.autograd.grad(output, x, dy)
+    torch.testing.assert_close(output, expected.to(x.dtype), rtol=0, atol=0)
+    torch.testing.assert_close(actual, wanted, rtol=0, atol=0)
+    torch.testing.assert_close(x, original, rtol=0, atol=0)
+    torch.testing.assert_close(dy, original_dy, rtol=0, atol=0)
+
+
 # ===========================================================================
 # Real NPU: RMSNorm — precision vs reference
 # ===========================================================================

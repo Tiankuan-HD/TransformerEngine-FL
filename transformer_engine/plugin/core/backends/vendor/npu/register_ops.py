@@ -42,7 +42,7 @@ def register_builtins(registry) -> None:
     if not backend.is_available():
         return
 
-    from . import triton_router
+    from . import triton_mla_rope, triton_router
 
     is_avail = backend.is_available
 
@@ -143,6 +143,14 @@ def register_builtins(registry) -> None:
             impl_id="vendor.npu",
             kind=BackendImplKind.VENDOR,
             fn=_bind_is_available(backend.rmsnorm_bwd, is_avail),
+            vendor="NPU",
+            priority=100,
+        ),
+        OpImpl(
+            op_name="triton_mla_interleaved_rope",
+            impl_id="vendor.npu",
+            kind=BackendImplKind.VENDOR,
+            fn=_bind_is_available(triton_mla_rope.mla_interleaved_rope, is_avail),
             vendor="NPU",
             priority=100,
         ),

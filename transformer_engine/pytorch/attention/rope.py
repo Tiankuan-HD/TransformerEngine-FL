@@ -11,9 +11,16 @@ import torch
 import transformer_engine_torch as tex
 from transformer_engine import te_device_type
 from transformer_engine.pytorch.cpp_extensions.fused_attn import QKVFormat
+from transformer_engine.pytorch.triton import mla_rope
 
 
-__all__ = ["RotaryPositionEmbedding", "apply_rotary_pos_emb", "apply_fused_qkv_rotary_pos_emb"]
+__all__ = [
+    "RotaryPositionEmbedding",
+    "apply_rotary_pos_emb",
+    "apply_fused_qkv_rotary_pos_emb",
+    "apply_dsa_rope",
+    "apply_dsa_rope_eager",
+]
 
 
 class RotaryPositionEmbedding(torch.nn.Module):
@@ -540,3 +547,57 @@ def apply_fused_qkv_rotary_pos_emb(
         cp_size,
         cp_rank,
     )
+
+
+def _dsa_rope_tables(x, cos, sin, cu_seqlens):
+    """Index packed rows by document position and keep BSHD tables shared across batches."""
+    if x.ndim not in (3, 4) or cos.ndim != 4 or cos.shape != sin.shape or cos.shape[::2] != (1, 1):
+        raise ValueError("Expected BSHD or THD input and matching [1, S, 1, D] RoPE tables.")
+    width = cos.shape[-1]
+    if width < 4 or width & (width - 1) or width > x.shape[-1]:
+        raise ValueError("DSv4 RoPE width must be a power of two >= 4 within the head dimension.")
+    if x.ndim == 3:
+        if cu_seqlens is None:
+            raise ValueError("Packed RoPE requires cu_seqlens.")
+        token_indices = torch.arange(x.shape[0], device=x.device)
+        sequences = torch.bucketize(token_indices, cu_seqlens[1:], right=True)
+        positions = token_indices - cu_seqlens[sequences]
+        # Compressed tensors may have output padding after cu_seqlens[-1].
+        positions = torch.where(token_indices < cu_seqlens[-1], positions, 0)
+        return cos[0, positions], sin[0, positions]
+    if cos.shape[1] < x.shape[1]:
+        raise ValueError("RoPE tables are shorter than the input sequence.")
+    return cos[:, : x.shape[1]], sin[:, : x.shape[1]]
+
+
+def apply_dsa_rope_eager(
+    x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, cu_seqlens: Optional[torch.Tensor] = None
+) -> torch.Tensor:
+    """Rotate trailing interleaved pairs in FP32, then restore the activation dtype."""
+    cos, sin = _dsa_rope_tables(x, cos, sin, cu_seqlens)
+    return mla_rope._rotate_eager(x, cos, sin)
+
+
+def apply_dsa_rope(
+    x: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    cu_seqlens: Optional[torch.Tensor] = None,
+    *,
+    allow_inplace: bool = False,
+) -> torch.Tensor:
+    """Rotate trailing pairs of BSHD or packed THD activations out of place.
+
+    Tables have shape [1, S, 1, D] with adjacent repeated frequencies. D must
+    be a power of two >= 4 within the head dimension. THD positions restart at
+    each boundary in cu_seqlens. This implementation only supports
+    allow_inplace=False and raises ValueError for allow_inplace=True.
+    """
+    if allow_inplace:
+        raise ValueError("allow_inplace=True is unsupported by this DSA RoPE implementation.")
+
+    if x.device.type != te_device_type() or cos.requires_grad or sin.requires_grad:
+        return apply_dsa_rope_eager(x, cos, sin, cu_seqlens)
+
+    cos, sin = _dsa_rope_tables(x, cos, sin, cu_seqlens)
+    return mla_rope.mla_interleaved_rope(x, cos, sin)
