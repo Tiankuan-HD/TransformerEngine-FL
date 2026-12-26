@@ -76,11 +76,11 @@ def _source_public_functions(path: Path) -> set[str]:
     }
 
 
-def test_manifest_contains_five_modules_and_sixteen_apis():
-    assert len(TARGET_MODULES) == 5
-    assert sum(map(len, TARGET_APIS.values())) == 16
-    assert len(TARGET_OPS) == 16
-    assert len(set(TARGET_OPS.values())) == 16
+def test_manifest_contains_six_modules_and_seventeen_apis():
+    assert len(TARGET_MODULES) == 6
+    assert sum(map(len, TARGET_APIS.values())) == 17
+    assert len(TARGET_OPS) == 17
+    assert len(set(TARGET_OPS.values())) == 17
 
 
 def test_manifest_op_names_are_prefixed():

@@ -44,6 +44,22 @@ _PATCH_CALLS: list[tuple[object, str, Callable[..., object]]] = [
 ]
 
 
+def _patch_triton_cuda_probe() -> None:
+    """Keep older transfer_to_npu releases from advertising the NPU as CUDA to Triton."""
+    if torch.version.cuda is not None or torch.cuda.is_available is not torch.npu.is_available:
+        return
+    try:
+        from triton.backends import backends
+    except ImportError:
+        return
+
+    if "nvidia" not in backends or "ascend" not in backends:
+        return
+    cuda = backends["nvidia"].driver
+    if cuda.is_active() and backends["ascend"].driver.is_active():
+        cuda.is_active = staticmethod(lambda: False)
+
+
 def apply_patch() -> None:
     """Apply NPU Python-side patches (idempotent, best-effort)."""
     try:
@@ -87,4 +103,5 @@ def apply_patch() -> None:
         except Exception:
             # Best-effort: patching should never crash import/initialization.
             continue
+    _patch_triton_cuda_probe()
     print(f"[TE-FL] NPU backend patches applied")

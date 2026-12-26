@@ -44,7 +44,7 @@ def register_builtins(registry) -> None:
 
     from transformer_engine.plugin.core.moe import MoeBackend
 
-    from . import moe_capabilities, moe_overlap, triton_router
+    from . import moe_capabilities, moe_overlap, triton_mla_rope, triton_router
 
     moe_backend = MoeBackend(
         device_type="npu",
@@ -152,6 +152,14 @@ def register_builtins(registry) -> None:
             impl_id="vendor.npu",
             kind=BackendImplKind.VENDOR,
             fn=_bind_is_available(backend.rmsnorm_bwd, is_avail),
+            vendor="NPU",
+            priority=100,
+        ),
+        OpImpl(
+            op_name="triton_mla_interleaved_rope",
+            impl_id="vendor.npu",
+            kind=BackendImplKind.VENDOR,
+            fn=_bind_is_available(triton_mla_rope.mla_interleaved_rope, is_avail),
             vendor="NPU",
             priority=100,
         ),
