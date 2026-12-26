@@ -91,7 +91,14 @@ class GroupedLinear(BasicOperation):
         Store all expert weights as one ``GroupedTensor`` parameter ``weight``.
         EXPERIMENTAL and subject to change. Gated by the
         ``NVTE_GROUPED_LINEAR_SINGLE_PARAM`` environment variable: if the env var
-        is not set this argument is forced to ``False`` with a warning.
+        is not set this argument is forced to ``False`` with a warning, except
+        for the dense expert weights selected by ``split_alignment``.
+    split_alignment : int, optional
+        For expert-parallel BF16/FP16 operations, pad each group's rows up to this
+        multiple. The split sizes describe the valid rows before padding.
+        Requires a single dense, bias-free weight of shape
+        ``(num_groups, out_features, in_features)``. With ``device="meta"``,
+        bind the existing expert parameter to ``weight`` before the first call.
     delay_wgrad_compute : bool, default = ``False``
         Whether to delay weight gradient computation
     single_grouped_bias : bool, default = ``False``
@@ -126,12 +133,11 @@ class GroupedLinear(BasicOperation):
         single_grouped_bias: bool = False,
         delay_wgrad_compute: bool = False,
         scale_bias: bool = False,
+        split_alignment: Optional[int] = None,
     ) -> None:
+        self.num_extra_inputs = 2 if scale_bias and bias else 1
         super().__init__()
-
         self._scale_bias: bool = scale_bias and bias
-        if self._scale_bias:
-            self.num_extra_inputs = 2
 
         self.wgrad_store = WeightGradStore(delay_wgrad_compute)
         self.wgrad_accumulation_and_reduce_hooks: list = []
@@ -140,9 +146,18 @@ class GroupedLinear(BasicOperation):
         self.num_groups: int = num_groups
         self.in_features: int = in_features
         self.out_features: int = out_features
-        single_grouped_weight, single_grouped_bias = resolve_grouped_linear_single_param_flags(
-            single_grouped_weight, single_grouped_bias
-        )
+        self.split_alignment = split_alignment
+        if split_alignment is None:
+            single_grouped_weight, single_grouped_bias = resolve_grouped_linear_single_param_flags(
+                single_grouped_weight, single_grouped_bias
+            )
+        else:
+            if type(split_alignment) is not int or split_alignment <= 0:
+                raise ValueError("split_alignment must be a positive integer")
+            if not single_grouped_weight or bias or single_grouped_bias:
+                raise ValueError("split_alignment requires single_grouped_weight=True and no bias")
+            if delay_wgrad_compute or accumulate_into_main_grad:
+                raise ValueError("Aligned dense weights require ordinary autograd weight gradients")
         self.single_grouped_weight: bool = single_grouped_weight
         self.single_grouped_bias: bool = single_grouped_bias
         self.use_bias: bool = bias
@@ -167,6 +182,20 @@ class GroupedLinear(BasicOperation):
         # RNG state tracker
         self._rng_state_tracker_function: Optional[Callable[[], CudaRNGStatesTracker]]
         self._rng_state_tracker_function = rng_state_tracker_function
+        self._accumulate_into_main_grad: bool = accumulate_into_main_grad
+
+        # A dense expert parameter is already packed. Do not create per-expert
+        # parameters or replace an externally bound Parameter on first use.
+        if self.split_alignment is not None:
+            if self._with_quantized_weight:
+                raise ValueError("Aligned dense expert weights do not support quantization")
+            self._has_external_weight = True
+            self.weight = torch.nn.Parameter(
+                torch.empty(num_groups, out_features, in_features, device=device, dtype=dtype)
+            )
+            if device.type != "meta":
+                self.reset_parameters()
+            return
 
         # Register weights
         # TODO(ksivaman): Proper support for meta device.
@@ -201,9 +230,6 @@ class GroupedLinear(BasicOperation):
         # Initialize weights if needed
         if device.type != "meta":
             self.reset_parameters()
-
-        # Whether to accumulate weight gradient into main_grad
-        self._accumulate_into_main_grad: bool = accumulate_into_main_grad
 
         self._apply_delay_wgrad_param_hooks()
 
@@ -317,8 +343,23 @@ class GroupedLinear(BasicOperation):
         """Whether an additive bias is being applied"""
         return self.use_bias
 
+    def _initialize_weights(self, weights: Iterable[torch.Tensor]) -> None:
+        """Initialize each expert separately using the configured RNG tracker."""
+        for weight in weights:
+            init_context = contextlib.nullcontext()
+            if self._rng_state_tracker_function is not None:
+                init_context = self._rng_state_tracker_function().fork()
+            with init_context:
+                torch.nn.init.kaiming_uniform_(weight, a=math.sqrt(5))
+
     def reset_parameters(self) -> None:
         """Initialize parameter buffers and values"""
+
+        if self.split_alignment is not None:
+            if self.weight.is_meta:
+                raise RuntimeError("Bind a dense expert Parameter to weight before first use")
+            self._initialize_weights(self.weight.unbind())
+            return
 
         # Parameter device
         device = self.weight0.device
@@ -336,12 +377,7 @@ class GroupedLinear(BasicOperation):
             device=device,
         )
         weights = [packed_weights[idx] for idx in range(self.num_groups)]
-        for weight in weights:
-            init_context = contextlib.nullcontext()
-            if self._rng_state_tracker_function is not None:
-                init_context = self._rng_state_tracker_function().fork()
-            with init_context:
-                torch.nn.init.kaiming_uniform_(weight, a=math.sqrt(5))
+        self._initialize_weights(weights)
 
         # Quantize weights if needed
         if self._with_quantized_weight:
@@ -556,6 +592,11 @@ class GroupedLinear(BasicOperation):
     def pre_first_fuser_forward(self) -> None:
         super().pre_first_fuser_forward()
 
+        # The EP matcher checks the externally bound parameter collectively.
+        # Do not materialize an unbound meta shell before that decision.
+        if self.split_alignment is not None:
+            return
+
         # Initialize params if needed
         if any(param.device.type == "meta" for param in self.parameters()):
             self.reset_parameters()
@@ -685,7 +726,7 @@ class GroupedLinear(BasicOperation):
             weight_is_quantized = False
             if getattr(self, "single_grouped_weight", False):
                 weight = getattr(self, "weight", None)
-                weight_is_quantized = weight is not None and weight.quantizer is not None
+                weight_is_quantized = getattr(weight, "quantizer", None) is not None
             else:
                 weight = getattr(self, f"weight{group_idx}", None)
                 weight_is_quantized = is_quantized_tensor(weight)
@@ -867,8 +908,7 @@ class GroupedLinear(BasicOperation):
     def _get_weight_tensors(self) -> list[torch.nn.Parameter]:
         """Return the weight parameters in registration order.
 
-        Length is 1 when ``single_grouped_weight=True`` (one
-        ``GroupedTensor`` parameter), otherwise ``num_groups``.
+        Length is 1 when ``single_grouped_weight=True``, otherwise ``num_groups``.
         """
         if self.single_grouped_weight:
             return [self.weight]
@@ -908,6 +948,64 @@ class GroupedLinear(BasicOperation):
             data=bias_data.reshape(-1),
         )
 
+    def _aligned_forward(
+        self, ctx: OperationContext, x: torch.Tensor, counts: torch.Tensor
+    ) -> torch.Tensor:
+        """Unfused reference for dense experts. Skip padding independently for each group."""
+        if (
+            FP8GlobalStateManager.is_fp8_enabled()
+            or x.dtype not in (torch.bfloat16, torch.float16)
+            or self.weight.dtype != x.dtype
+            or self.weight.device != x.device
+        ):
+            raise ValueError(
+                "Aligned dense experts require matching BF16/FP16 inputs and weights on one device"
+            )
+        if (
+            self.weight.shape != (self.num_groups, self.out_features, self.in_features)
+            or not self.weight.is_contiguous()
+            or x.ndim != 2
+            or x.shape[1] != self.in_features
+        ):
+            raise ValueError("Invalid aligned GroupedLinear input or dense weight layout")
+        if counts.shape != (self.num_groups,) or counts.dtype not in (torch.int32, torch.int64):
+            raise ValueError("Expected one integer count per expert")
+
+        slices = []
+        offset = 0
+        for count in counts.tolist():
+            if count < 0:
+                raise ValueError("Expert counts must be nonnegative")
+            slices.append(slice(offset, offset + count))
+            offset += round_up_to_nearest_multiple(count, self.split_alignment)
+        if x.size(0) != offset and not (offset == 0 and x.size(0) == self.split_alignment):
+            raise ValueError("Input row count does not match the aligned expert splits")
+
+        out = x.new_zeros((x.size(0), self.out_features))
+        for idx, rows in enumerate(slices):
+            if rows.start != rows.stop:
+                out[rows] = torch.nn.functional.linear(x[rows], self.weight[idx])
+        if ctx.requires_grad:
+            ctx.expert_slices = slices
+            ctx.save_for_backward(self.weight, x if self.weight.requires_grad else None)
+        return out
+
+    @staticmethod
+    def _aligned_backward(
+        ctx: OperationContext, grad_output: torch.Tensor
+    ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
+        """Return a single dense weight gradient with zeros for empty experts."""
+        weight, x = ctx.saved_tensors
+        grad_output = grad_output.to(weight.dtype)
+        grad_input = grad_output.new_zeros((grad_output.size(0), weight.size(-1)))
+        grad_weight = torch.zeros_like(weight) if x is not None else None
+        for idx, rows in enumerate(ctx.expert_slices):
+            if rows.start != rows.stop:
+                grad_input[rows] = grad_output[rows] @ weight[idx]
+                if grad_weight is not None:
+                    grad_weight[idx] = grad_output[rows].t() @ x[rows]
+        return grad_input, grad_weight
+
     def fuser_forward(
         self,
         basic_op_ctxs: list[OperationContext],
@@ -918,6 +1016,11 @@ class GroupedLinear(BasicOperation):
         next_op_input_quantizer: Optional[Quantizer],
         basic_op_kwargs: list[dict[str, Any]],
     ) -> tuple[torch.Tensor, Iterable[Iterable[torch.Tensor]]]:
+        if self.split_alignment is not None:
+            with torch.autocast(device_type=input_.device.type, enabled=False):
+                out = self._aligned_forward(basic_op_ctxs[0], input_, basic_op_extra_inputs[0][0])
+            return out, [()]
+
         num_groups = self.num_groups
         weight_param = self.weight if self.single_grouped_weight else self.weight0
         device = weight_param.device
@@ -1344,6 +1447,10 @@ class GroupedLinear(BasicOperation):
         Iterable[Iterable[Optional[torch.Tensor]]],
     ]:
         ctx = basic_op_ctxs[0]
+        if self.split_alignment is not None:
+            with torch.autocast(device_type=grad_output.device.type, enabled=False):
+                dx, dw = self._aligned_backward(ctx, grad_output)
+            return dx, [(dw,)], [(None,)]
         # Dispatch to the path used in forward (saved as ``ctx.use_grouped_tensor_path``).
         if getattr(ctx, "use_grouped_tensor_path", False):
             return self._fuser_backward_grouped_tensor(

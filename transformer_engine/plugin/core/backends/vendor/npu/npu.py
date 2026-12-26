@@ -10,27 +10,25 @@ by delegating to transformer_engine_npu (pip-installed from TransformerEngineNPU
 
 from __future__ import annotations
 
+import math
+import os
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from functools import lru_cache
 from importlib.util import find_spec
 from math import prod
 from typing import Any, List, Optional, Tuple, Union
-import math
-import os
 from weakref import WeakKeyDictionary
 
 import torch
 import torch.distributed as dist
-from torch.autograd.function import once_differentiable
 from torch.utils._python_dispatch import TorchDispatchMode
 from torch.utils.checkpoint import checkpoint
 
 from ....logger_manager import get_logger
 from ....manager import get_default_manager
-from ....ops import TEFLBackendBase, NVTE_Fused_Attn_Backend, DType
+from ....ops import DType, NVTE_Fused_Attn_Backend, TEFLBackendBase
 from .flash_attention import NPUFlashAttention
-
 
 _DTYPE_TO_TORCH = {
     0: torch.uint8,
@@ -112,158 +110,112 @@ def _communicator(group, device):
     backend = group._get_backend(device)
     backend_name = backend.name()
     if backend_name == "hccl":
-        return backend.get_hccl_comm_name(dist.get_rank())
+        # TorchNPU's get_hccl_comm_name takes a global rank even for a subgroup.
+        # The backend object, not the rank argument, selects the communicator.
+        name = backend.get_hccl_comm_name(dist.get_rank())
+        return name if _valid_moe_comm_name(name) else None
     if backend_name == "flagcx":
         import flagcx
 
         get_name = getattr(flagcx, "get_hccl_comm_name", None)
         if get_name is not None:
-            return get_name(backend, device.index)
+            name = get_name(backend, device.index)
+            return name if _valid_moe_comm_name(name) else None
     return None
 
 
+def _valid_moe_comm_name(name):
+    """Validate the public TorchNPU communicator-name contract."""
+    try:
+        return (
+            isinstance(name, str) and bool(name) and "\0" not in name and len(name.encode()) < 128
+        )
+    except UnicodeEncodeError:
+        return False
+
+
 def supports_moe_group(group, device):
-    """Probe the existing communicator; all EP ranks must participate."""
-    return _communicator(group, device) is not None
+    """Check the transport locally. Only ep_prepare may obtain the communicator."""
+    return group._get_backend(device).name() in ("hccl", "flagcx") and is_moe_available()
 
 
-def _group_sizes(counts, experts, device):
-    return torch.tensor(counts, dtype=torch.int64, device=device).reshape(-1, experts).sum(0)
-
-
-def _weight_gradient(grad, x, sizes):
-    return _get_torch_npu().npu_grouped_matmul(
-        [grad.t()], [x], group_list=sizes, group_list_type=1, split_item=3, group_type=2
-    )[0]
-
-
-class _AllToAllVGroupedMatmul(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, x, weight, group, send_counts, recv_counts):
-        name = _communicator(group, x.device)
-        if name is None:
-            raise NotImplementedError("MoE fusion requires an HCCL communicator")
-        output, _, permuted = _get_torch_npu().npu_alltoallv_gmm(
+def _dispatch_matmul(x, weight, name, peers, send, recv, *, transpose=False):
+    """Dispatch compact rows to experts for FC1 or the FC2 input gradient."""
+    with torch.autocast(device_type=x.device.type, enabled=False):
+        output, _, received = _get_torch_npu().npu_alltoallv_gmm(
             x,
             weight,
             name,
-            group.size(),
-            send_counts,
-            recv_counts,
-            trans_gmm_weight=True,
-            permute_out_flag=ctx.needs_input_grad[1],
+            peers,
+            send,
+            recv,
+            trans_gmm_weight=transpose,
+            permute_out_flag=True,
         )
-        ctx.save_for_backward(permuted, weight)
-        ctx.group, ctx.name = group, name
-        ctx.send_counts, ctx.recv_counts = send_counts, recv_counts
-        return output
-
-    @staticmethod
-    @once_differentiable
-    def backward(ctx, grad):
-        x, weight = ctx.saved_tensors
-        grad = grad.contiguous()
-        dx, _ = _get_torch_npu().npu_gmm_alltoallv(
-            grad,
-            weight,
-            ctx.name,
-            ctx.group.size(),
-            ctx.recv_counts,
-            ctx.send_counts,
-        )
-        dw = None
-        if ctx.needs_input_grad[1]:
-            sizes = _group_sizes(ctx.recv_counts, weight.shape[0], grad.device)
-            dw = _weight_gradient(grad, x, sizes)
-        return dx if ctx.needs_input_grad[0] else None, dw, None, None, None
+    rows = sum(recv)
+    if (
+        output.shape != (rows, weight.size(1 if transpose else 2))
+        or output.dtype != x.dtype
+        or output.device != x.device
+    ):
+        raise RuntimeError("Unexpected MoE dispatch GEMM result")
+    if (
+        received is None
+        or received.shape != (rows, x.size(1))
+        or received.dtype != x.dtype
+        or received.device != x.device
+    ):
+        raise RuntimeError("Unexpected MoE dispatch permute_out")
+    return output, received
 
 
-class _GroupedMatmulAllToAllV(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, x, weight, group, send_counts, recv_counts):
-        name = _communicator(group, x.device)
-        if name is None:
-            raise NotImplementedError("MoE fusion requires an HCCL communicator")
+def _return_matmul(x, weight, name, peers, send, recv, *, transpose=False):
+    """Return compact rows to their sources, reversing the count vectors once."""
+    with torch.autocast(device_type=x.device.type, enabled=False):
         output, _ = _get_torch_npu().npu_gmm_alltoallv(
-            x,
-            weight,
-            name,
-            group.size(),
-            recv_counts,
-            send_counts,
-            trans_gmm_weight=True,
+            x, weight, name, peers, recv, send, trans_gmm_weight=transpose
         )
-        ctx.save_for_backward(x, weight)
-        ctx.group, ctx.name = group, name
-        ctx.send_counts, ctx.recv_counts = send_counts, recv_counts
-        return output
-
-    @staticmethod
-    @once_differentiable
-    def backward(ctx, grad):
-        x, weight = ctx.saved_tensors
-        dx, _, permuted = _get_torch_npu().npu_alltoallv_gmm(
-            grad.contiguous(),
-            weight,
-            ctx.name,
-            ctx.group.size(),
-            ctx.send_counts,
-            ctx.recv_counts,
-            permute_out_flag=ctx.needs_input_grad[1],
-        )
-        dw = None
-        if ctx.needs_input_grad[1]:
-            sizes = _group_sizes(ctx.recv_counts, weight.shape[0], grad.device)
-            dw = _weight_gradient(permuted, x, sizes)
-        return dx if ctx.needs_input_grad[0] else None, dw, None, None, None
+    if (
+        output.shape != (sum(send), weight.size(1 if transpose else 2))
+        or output.dtype != x.dtype
+        or output.device != x.device
+    ):
+        raise RuntimeError("Unexpected MoE return GEMM result")
+    return output
 
 
-def _packed_weight(weights, dtype):
-    # Stack only the legacy tuple input; preserve the parent Parameter's gradient path.
-    weight = weights if isinstance(weights, torch.Tensor) else torch.stack(tuple(weights))
-    return weight.to(dtype).contiguous()
+def _weight_gradient(grad, x, sizes, empty_experts):
+    # Keep the saved payload dtype across both grouped and one-expert paths.
+    with torch.autocast(device_type=grad.device.type, enabled=False):
+        if sizes.numel() == 1:
+            # Tensor-form group_list_type=1 rejects a one-element list on some
+            # supported TorchNPU releases. Keep the [1, out, in] result layout.
+            return (grad.t() @ x).unsqueeze(0)
+        product = _get_torch_npu().npu_grouped_matmul(
+            [grad.t()], [x], group_list=sizes, group_list_type=1, split_item=3, group_type=2
+        )[0]
+    if (
+        product.shape != (sizes.numel(), grad.size(1), x.size(1))
+        or product.device != grad.device
+        or product.dtype != grad.dtype
+    ):
+        raise RuntimeError("Unexpected MoE weight gradient")
+    # A zero-sized expert must not contribute uninitialized storage to DDP.
+    for index in empty_experts:
+        product[index].zero_()
+    return product
 
 
 def is_moe_available():
+    """All five TE operations require the same MC2 pair and backward primitives."""
     try:
-        torch_npu = _get_torch_npu()
+        extension = _get_torch_npu()
     except ImportError:
         return False
-    return all(
-        callable(getattr(torch_npu, name, None))
-        for name in (
-            "npu_alltoallv_gmm",
-            "npu_gmm_alltoallv",
-            "npu_grouped_matmul",
-        )
+    return callable(getattr(dist, "all_to_all_single", None)) and all(
+        callable(getattr(extension, name, None))
+        for name in ("npu_alltoallv_gmm", "npu_gmm_alltoallv", "npu_grouped_matmul")
     )
-
-
-def is_moe_fusion_available(group=None, device=None):
-    """Probe locally first. All EP ranks must participate in the group probe."""
-    manager = get_default_manager()
-    for name in ("moe_alltoallv_grouped_matmul", "moe_grouped_matmul_alltoallv"):
-        try:
-            fn = manager.resolve(name)
-        except RuntimeError:
-            return False
-        if group is not None:
-            supports_group = getattr(fn, "_supports_group", None)
-            if supports_group is None or not supports_group(group, device):
-                return False
-    return True
-
-
-def supports_moe_counts(counts, hidden_size, element_size):
-    """Check both collective directions from the shared [source, expert] CPU counts."""
-    ep_size = counts.size(0)
-    if hidden_size <= 0 or element_size <= 0 or counts.max().item() >= 65536:
-        return False
-    # FC1 dispatch and FC2 combine exchange hidden-size rows in opposite directions.
-    sent = counts.sum(dim=1)
-    received = counts.reshape(ep_size, ep_size, -1).sum(dim=(0, 2))
-    max_rows = max(sent.max().item(), received.max().item())
-    return sent.min().item() > 0 and max_rows < 52428800
 
 
 _FLASH_REPLAY = ContextVar("npu_attention_replay", default=None)
@@ -641,28 +593,6 @@ class NPUBackend(TEFLBackendBase):
             cumulative = cumulative * logical_last_dim
         return torch.cat((torch.zeros_like(first_dims[:1]), cumulative), dim=0)
 
-    @staticmethod
-    def alltoallv_grouped_matmul(x, weights, group, send_counts, recv_counts):
-        """Exchange expert tokens and apply FC1; differentiate inputs and weights."""
-        return _AllToAllVGroupedMatmul.apply(
-            x.contiguous(),
-            _packed_weight(weights, x.dtype),
-            group,
-            tuple(send_counts),
-            tuple(recv_counts),
-        )
-
-    @staticmethod
-    def grouped_matmul_alltoallv(x, weights, group, send_counts, recv_counts):
-        """Apply FC2 and return tokens to their source ranks, including backward."""
-        return _GroupedMatmulAllToAllV.apply(
-            x.contiguous(),
-            _packed_weight(weights, x.dtype),
-            group,
-            tuple(send_counts),
-            tuple(recv_counts),
-        )
-
     # ===================== Attention =====================
 
     @staticmethod
@@ -710,6 +640,7 @@ class NPUBackend(TEFLBackendBase):
         TransformerEngineNPU only supports FlashAttention backend
         """
         from packaging.version import Version as PkgVersion
+
         from ....logger_manager import get_logger
 
         logger = get_logger()

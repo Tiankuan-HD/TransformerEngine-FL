@@ -6,20 +6,34 @@
 from __future__ import annotations
 
 import atexit
+import math
+import struct
 import warnings
+from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
+from dataclasses import dataclass
+from hashlib import sha256
 from typing import Optional
 
 import torch
 import torch.distributed as dist
-
 import transformer_engine_torch as tex
+
+from transformer_engine.plugin.core.moe import OVERLAP_OPS, MoeBinding, moe_bindings
 
 from .cpu_offload import mark_not_offload
 from .distributed import symm_mem_alloc
 
-
 __all__ = [
     "EpBuffer",
+    "EpConfig",
+    "MOE_PROTOCOL_VERSION",
+    "MoeCapabilities",
+    "MoeOverlapUnsupported",
+    "is_moe_overlap_available",
+    "query_moe_capabilities",
+    "reject_moe_preflight",
+    "supports_moe_spec",
     "ep_bootstrap",
     "ep_finalize",
     "ep_dispatch",
@@ -158,6 +172,346 @@ def ep_finalize() -> None:
         _EP_GROUP = None
 
 
+_OVERLAP_OPS = OVERLAP_OPS
+_MOE_PAYLOAD_DTYPES = (torch.bfloat16, torch.float16)
+
+
+MOE_PROTOCOL_VERSION = 2
+
+
+class MoeOverlapUnsupported(RuntimeError):
+    """A refusal is recoverable only after a completed group vote before payload."""
+
+    def __init__(
+        self,
+        reason: str,
+        *,
+        stage: str = "unknown",
+        collective: bool = False,
+    ):
+        super().__init__(reason)
+        self.reason = reason
+        self.stage = stage
+        self.collective = collective
+
+    @property
+    def can_fallback(self) -> bool:
+        """Whether all ranks have explicitly declined before any payload exchange."""
+        return self.collective and self.stage in ("preflight", "prepare")
+
+
+@dataclass(frozen=True)
+class EpConfig:
+    """One eager expert-parallel MLP on a real, consecutively partitioned EP group.
+
+    Inputs and weights share the payload dtype. Router weights and their gradients
+    remain FP32. The public output is always reduced into original token order.
+    """
+
+    ep_group: dist.ProcessGroup
+    num_local_experts: int
+    hidden_dim: int
+    top_k: int
+    alignment: int = 256
+    clamp_value: Optional[float] = None
+    preserve_fp32_scales: bool = True
+    full_output: bool = False
+    payload_dtype: torch.dtype = torch.bfloat16
+    ffn_dim: int = 0
+    gated_linear_unit: bool = True
+
+
+@dataclass(frozen=True)
+class MoeCapabilities:
+    """Local eligibility for FusedMoE before checking the group and batch."""
+
+    software_candidate: bool
+    operations_available: bool = False
+    native_limits: object = None
+    reason: str = ""
+    policy_key: str = ""
+    binding: Optional[MoeBinding] = None
+
+    @property
+    def native(self) -> bool:
+        """Whether the selected implementation can proceed to group agreement."""
+        return self.native_limits is not None
+
+
+def supports_moe_spec(config: EpConfig, ffn_dim: int | None = None) -> bool:
+    """Check the software contract without importing an accelerator backend."""
+    peers = config.ep_group.size()
+    if ffn_dim is None:
+        ffn_dim = config.ffn_dim
+    local, hidden, limit = config.num_local_experts, config.hidden_dim, config.clamp_value
+    return (
+        all(type(v) is int for v in (peers, local, hidden, ffn_dim, config.top_k))
+        and peers >= 2
+        and local > 0
+        and 1 <= config.top_k <= peers * local
+        and config.payload_dtype in _MOE_PAYLOAD_DTYPES
+        and hidden > 0
+        and ffn_dim > 0
+        and (config.ffn_dim == 0 or config.ffn_dim == ffn_dim)
+        and type(config.alignment) is int
+        and config.alignment > 0
+        and config.gated_linear_unit
+        and config.preserve_fp32_scales
+        and not config.full_output
+        and (limit is None or (math.isfinite(limit) and limit > 0))
+    )
+
+
+def _selected_moe_ops(device=None, *, require_enabled=True):
+    """Consult the same manager as tex, before touching any communicator."""
+    from transformer_engine.plugin import tefl
+    from transformer_engine.plugin.core.manager import get_default_manager
+
+    manager = get_default_manager()
+    if tex is tefl and getattr(tefl, "_manager", None) is manager:
+        yield from moe_bindings(manager, device, require_enabled=require_enabled)
+
+
+def is_moe_overlap_available(
+    group: Optional[dist.ProcessGroup] = None,
+    device: Optional[torch.device] = None,
+    *,
+    require_enabled: bool = False,
+) -> bool:
+    """Check bindings separately from opt-in, unless require_enabled is set."""
+    if group is not None and device is None:
+        return False
+    try:
+        return any(
+            group is None or binding.backend.supports_group(group, device)
+            for binding in _selected_moe_ops(device, require_enabled=require_enabled)
+        )
+    except (ImportError, RuntimeError, ValueError, TypeError, AttributeError, OSError):
+        return False
+
+
+def _agreement_device(group: dist.ProcessGroup, preferred: Optional[torch.device]) -> torch.device:
+    """Pick a process-group device even if the local input is malformed."""
+    try:
+        if str(dist.get_backend(group)).lower() == "gloo":
+            return torch.device("cpu")
+        devices = [d for d in group._device_types if d.type != "cpu"]
+        if len(devices) == 1:
+            kind = devices[0].type
+            return torch.device(kind, torch.get_device_module(kind).current_device())
+    except (AttributeError, RuntimeError, ValueError, TypeError):
+        pass
+    return preferred or torch.device("cpu")
+
+
+def query_moe_capabilities(
+    config: EpConfig,
+    ffn_dim: int | None = None,
+    device: torch.device | None = None,
+    *,
+    tensors: tuple[torch.Tensor, ...] = (),
+) -> MoeCapabilities:
+    """Check local bindings and operands without communicator lookup or collectives."""
+    ffn_dim = config.ffn_dim if ffn_dim is None else ffn_dim
+    if not supports_moe_spec(config, ffn_dim):
+        return MoeCapabilities(False, reason="unsupported_software_spec")
+    if device is None:
+        device = tensors[0].device if tensors else _agreement_device(config.ep_group, None)
+    if tensors:
+        # X may still have a batch dimension at the Megatron boundary. The
+        # actual two-dimensional contiguous operand is rechecked in preflight.
+        x, *weights = tensors
+        local, hidden = config.num_local_experts, config.hidden_dim
+        if x.ndim < 2 or x.size(-1) != hidden:
+            return MoeCapabilities(True, reason="invalid_input_shape")
+        if (
+            len(weights) != 2
+            or weights[0].shape != (local, 2 * ffn_dim, hidden)
+            or weights[1].shape != (local, hidden, ffn_dim)
+        ):
+            return MoeCapabilities(True, reason="invalid_weight_shape")
+    reason = "no_compatible_ep_backend"
+    try:
+        from transformer_engine.plugin.core.policy import get_policy, get_policy_epoch
+
+        for binding in _selected_moe_ops(device):
+            backend = binding.backend
+            if not backend.supports_group(config.ep_group, device):
+                reason = "unsupported_ep_group"
+                continue
+            limits, reason = backend.local_capabilities(config, ffn_dim, device, tensors)
+            if limits is not None:
+                key = (
+                    f"{binding.impl_id}:{get_policy().fingerprint()}:{get_policy_epoch()}:"
+                    f"{tex._manager.registry.generation}"
+                )
+                return MoeCapabilities(True, True, limits, policy_key=key, binding=binding)
+    except (ImportError, RuntimeError, ValueError, TypeError, AttributeError, OSError) as exc:
+        reason = f"local_capability_probe_failed:{type(exc).__name__}"
+    return MoeCapabilities(True, reason=reason)
+
+
+@dataclass(frozen=True, eq=False)
+class _OverlapBuffer:
+    """Shared by the Dispatch and Combine operations. Contains no per-call state."""
+
+    config: EpConfig
+
+    def new_state(
+        self,
+        device: torch.device,
+        topk_idx_dtype: torch.dtype,
+        *,
+        binding: MoeBinding | None = None,
+    ) -> _OverlapState:
+        return _OverlapState(self.config, device, topk_idx_dtype, binding)
+
+
+class _OverlapState:
+    """Own one forward's eager counts, handle, and backend routing metadata."""
+
+    eager = True
+    recv_capacity_per_rank = None
+
+    def __init__(
+        self,
+        config: EpConfig,
+        device: torch.device,
+        topk_idx_dtype: torch.dtype,
+        binding: MoeBinding | None,
+    ):
+        from transformer_engine.plugin.core.policy import get_policy
+
+        self.binding = binding
+        self.policy = get_policy()
+        self.config = config
+        self.device = device
+        self.top_k = config.top_k
+        self.alignment = config.alignment
+        self.payload_dtype = config.payload_dtype
+        self.limits = None
+        self.payload_started = False
+        self.topk_idx_dtype = topk_idx_dtype
+        # The tensor is an identity token. Never expose Python addresses to the device.
+        self.handle_mem = torch.empty(1, device=device, dtype=torch.uint8)
+        self.total_recv_tokens = torch.empty(1, device="cpu", dtype=torch.int64)
+
+    @contextmanager
+    def bind(self):
+        """Scope a handle to its forward or backward, including exceptional exits."""
+        from transformer_engine.plugin.core.policy import get_policy, policy_context
+
+        # A forward may have run in a temporary selection policy. Its backward
+        # must use that policy even after control has left the original context.
+        policy = self.binding.execution_policy(tex._manager) if self.binding else self.policy
+        scope = nullcontext() if get_policy() == policy else policy_context(policy)
+        token = _active_overlap.set(self)
+        try:
+            with scope, torch.autocast(device_type=self.device.type, enabled=False):
+                yield self
+        finally:
+            _active_overlap.reset(token)
+
+
+_active_overlap: ContextVar[Optional[_OverlapState]] = ContextVar("te_ep_overlap", default=None)
+
+
+def _get_moe_overlap_state(handle_mem: torch.Tensor) -> _OverlapState:
+    state = _active_overlap.get()
+    if state is None or state.handle_mem is not handle_mem:
+        raise RuntimeError("EP handle does not belong to the current MoE call")
+    return state
+
+
+# The IDs are part of the wire protocol. Keep rejected windows the same
+# width as valid ones, including failures before a fuser was constructed.
+_PREFLIGHT_REASONS = (
+    "accepted",
+    "unmatched_sequence",
+    "invalid_setup",
+    "invalid_operands_or_channels",
+    "unsupported_native",
+    "local_metadata_error",
+)
+
+
+def reject_moe_preflight(config: EpConfig, device: torch.device | None) -> None:
+    """Decline a local sequence setup at the same vote as a matched peer.
+
+    This is only for callers building the operation graph before any operator
+    executes. A completed vote always raises a collective rejection.
+    """
+    _agree_moe_overlap(config, device, matched=False, reason="invalid_setup")
+
+
+def _agree_moe_overlap(
+    config: EpConfig,
+    device: torch.device | None,
+    *,
+    matched: bool,
+    ffn_dim: int = 0,
+    backward: bool | None = None,
+    limits=None,
+    reason: str = "unmatched_sequence",
+    impl_id: str = "",
+) -> None:
+    """Meet at one fixed-width vote on matched, unmatched and invalid sequences."""
+    group = config.ep_group
+    device = _agreement_device(group, device)
+    # A setup failure may have no FC2 or gradient information. Such a rank
+    # must still join this vote, never the variable-width expert count exchange.
+    try:
+        matched = matched and supports_moe_spec(config, ffn_dim)
+        spec = [
+            group.size(),
+            config.num_local_experts,
+            config.top_k,
+            config.hidden_dim,
+            config.ffn_dim or ffn_dim,
+            {torch.bfloat16: 1, torch.float16: 2}.get(config.payload_dtype, -1),
+            config.alignment,
+            int(config.full_output),
+            int(config.clamp_value is not None),
+            *struct.pack("!d", config.clamp_value or 0.0),
+        ]
+        descriptor = tuple(getattr(limits, "descriptor", (0,) * 6))
+        if len(descriptor) != 6 or any(
+            type(v) is not int or not -(1 << 63) <= v < (1 << 63) for v in (*spec, *descriptor)
+        ):
+            raise ValueError("Invalid MoE descriptor field")
+    except (TypeError, AttributeError, ValueError, OverflowError, struct.error):
+        matched, reason = False, "local_metadata_error"
+        spec, descriptor = [0] * 17, (0,) * 6
+    fields = [
+        MOE_PROTOCOL_VERSION,
+        0 if matched else _PREFLIGHT_REASONS.index(reason),
+        -1 if backward is None else int(backward),
+        *spec,
+        *descriptor,
+        # Compare the selected implementation using one reserved word of the 29-word vote.
+        int.from_bytes(sha256(impl_id.encode()).digest()[:7], "big"),
+        0,
+        0,
+    ]
+    local = torch.tensor(fields, dtype=torch.int64, device=device)
+    gathered = local.new_empty(group.size() * local.numel())
+    dist.all_gather_into_tensor(gathered, local, group=group)
+    votes = gathered.view(group.size(), -1).cpu()
+    if not (votes[:, 0] == MOE_PROTOCOL_VERSION).all():
+        raise RuntimeError("EP ranks disagree on the MoE protocol version")
+    known = votes[votes[:, 2] >= 0, 2]
+    if known.numel() and not (known == known[0]).all():
+        raise RuntimeError("EP ranks disagree on MoE backward participation")
+    declined = votes[votes[:, 1] != 0]
+    if declined.numel():
+        reasons = sorted({_PREFLIGHT_REASONS[i] for i in declined[:, 1].tolist()})
+        raise MoeOverlapUnsupported(",".join(reasons), stage="preflight", collective=True)
+    if not (votes[:, 3:] == votes[0, 3:]).all():
+        raise MoeOverlapUnsupported(
+            "inconsistent_spec_or_limits", stage="preflight", collective=True
+        )
+
+
 # Buffer
 
 
@@ -188,6 +542,15 @@ class EpBuffer:
         "recv_topk_weights_symm_buf",
         "grad_expert_out_symm_buf",
     )
+
+    @staticmethod
+    def from_config(config: EpConfig) -> _OverlapBuffer:
+        """Create the immutable buffer specification for a paired MoE sequence.
+
+        Unlike the NCCL EP constructor, this does not allocate device state.
+        Each invocation gets private buffers that live until its own backward.
+        """
+        return _OverlapBuffer(config)
 
     def _alloc_symm_buffers(self) -> None:
         """Fill in buffer-owned symm-mem buffers the caller did not supply.

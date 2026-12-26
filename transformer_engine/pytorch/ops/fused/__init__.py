@@ -35,3 +35,4 @@ from .grouped_mlp import (  # pylint: disable=wrong-import-position
     GroupedMLP_CuTeGEMMGLU,
     GroupedMLP_CuTeGEMMUnary,
 )
+from .moe_overlap import FusedMoE  # pylint: disable=wrong-import-position
