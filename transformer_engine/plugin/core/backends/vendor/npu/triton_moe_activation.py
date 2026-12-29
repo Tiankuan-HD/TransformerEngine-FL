@@ -65,7 +65,7 @@ def _vector_cores(index):
     return int(triton.runtime.driver.active.utils.get_device_properties(index)["num_vectorcore"])
 
 
-def clamped_swiglu(x, scales, limit, grad=None):
+def clamped_swiglu(x, scales, limit, grad=None, *, grad_out=None):
     """Consume compact expert rows with FP32 math and main-dtype rounding."""
     # MC2 returns contiguous rows. Keep the launch contract explicit in
     # case an alternate backend later supplies a strided gradient.
@@ -79,11 +79,24 @@ def clamped_swiglu(x, scales, limit, grad=None):
         raise TypeError("Expected FP32 scales and matching activation and gradient dtypes")
     rows, width = x.size(0), x.size(1) // 2
     backward = grad is not None
-    out = torch.empty_like(x) if backward else x.new_empty(rows, width)
+    if grad_out is not None:
+        if (
+            not backward
+            or grad_out.shape != x.shape
+            or grad_out.dtype != x.dtype
+            or grad_out.device != x.device
+            or not grad_out.is_contiguous()
+        ):
+            raise ValueError("Expected a contiguous SwiGLU input-gradient buffer matching x")
+        out = grad_out
+    else:
+        out = torch.empty_like(x) if backward else x.new_empty(rows, width)
     dp = torch.empty_like(scales) if backward else None
     if rows:
         cols = min(triton.next_power_of_2(width), 512)
-        tile = min(4, 1024 // cols)
+        # Four independent rows amortize loop overhead. Keep the column
+        # tile fixed to preserve the FP32 reduction order for each scale.
+        tile = 4
         grid = (min(_vector_cores(x.device.index), triton.cdiv(rows, tile)),)
         _scaled_swiglu[grid](
             x,

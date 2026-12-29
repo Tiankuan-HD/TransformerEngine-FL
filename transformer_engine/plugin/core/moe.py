@@ -27,6 +27,9 @@ class MoeBackend:
     enabled: Callable
     supports_group: Callable
     local_capabilities: Callable
+    # The backend can consume dY internally and return fresh grouped GEMM
+    # gradients instead of writing caller-allocated copies of both weights.
+    compact_backward: bool = False
 
 
 @dataclass(frozen=True)

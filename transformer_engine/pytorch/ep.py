@@ -31,6 +31,7 @@ __all__ = [
     "MoeCapabilities",
     "MoeOverlapUnsupported",
     "is_moe_overlap_available",
+    "moe_preflight_exchange",
     "query_moe_capabilities",
     "reject_moe_preflight",
     "supports_moe_spec",
@@ -176,7 +177,7 @@ _OVERLAP_OPS = OVERLAP_OPS
 _MOE_PAYLOAD_DTYPES = (torch.bfloat16, torch.float16)
 
 
-MOE_PROTOCOL_VERSION = 2
+MOE_PROTOCOL_VERSION = 3
 
 
 class MoeOverlapUnsupported(RuntimeError):
@@ -435,6 +436,24 @@ _PREFLIGHT_REASONS = (
 )
 
 
+_preflight_exchange = ContextVar("te_moe_preflight_exchange", default=None)
+
+
+@contextmanager
+def moe_preflight_exchange(exchange):
+    """Coalesce one eager EP preflight with the caller's own agreement.
+
+    The callback gathers the 29 int64 fields on the given EP group and returns
+    their CPU matrix in rank order. It must also participate on a declined
+    sequence. TE still checks the full contract before preparing any payload.
+    """
+    token = _preflight_exchange.set(exchange)
+    try:
+        yield
+    finally:
+        _preflight_exchange.reset(token)
+
+
 def reject_moe_preflight(config: EpConfig, device: torch.device | None) -> None:
     """Decline a local sequence setup at the same vote as a matched peer.
 
@@ -493,10 +512,20 @@ def _agree_moe_overlap(
         0,
         0,
     ]
-    local = torch.tensor(fields, dtype=torch.int64, device=device)
-    gathered = local.new_empty(group.size() * local.numel())
-    dist.all_gather_into_tensor(gathered, local, group=group)
-    votes = gathered.view(group.size(), -1).cpu()
+    exchange = _preflight_exchange.get()
+    if exchange is None:
+        local = torch.tensor(fields, dtype=torch.int64, device=device)
+        gathered = local.new_empty(group.size() * local.numel())
+        dist.all_gather_into_tensor(gathered, local, group=group)
+        votes = gathered.view(group.size(), -1).cpu()
+    else:
+        # Do not retain the outer callback during subsequent operations.
+        _preflight_exchange.set(None)
+        votes = exchange(group, fields)
+    # All fields, including the selected backend, limits and backward edges,
+    # agree in the common case. Only decode individual fields on disagreement.
+    if matched and torch.equal(votes, votes[:1].expand_as(votes)):
+        return
     if not (votes[:, 0] == MOE_PROTOCOL_VERSION).all():
         raise RuntimeError("EP ranks disagree on the MoE protocol version")
     known = votes[votes[:, 2] >= 0, 2]

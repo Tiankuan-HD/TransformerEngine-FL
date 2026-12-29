@@ -200,6 +200,9 @@ class FusedMoE(FusedOperation):
             input_.device, topk_idx.dtype, binding=prepared["binding"]
         )
         buffer.limits = prepared["limits"]
+        # A checkpoint's first pass has no backward. MC2 can omit permute_out
+        # on every rank; the recomputed forward will request it again.
+        buffer.save_input = backward
         tokens_per_expert = input_.new_empty(config.num_local_experts, dtype=torch.int64)
         # Leave a word of front padding to align the vector of expert row ends.
         expert_token_offsets = input_.new_empty(config.num_local_experts + 2, dtype=torch.int64)[1:]
@@ -251,7 +254,8 @@ class FusedMoE(FusedOperation):
         recv_tokens, recv_weights, gemm_out, act_out, offsets, w1, w2 = ctx.saved_tensors
         rows, hidden = gemm_out.size(0), buffer.config.hidden_dim
         grad_result = grad_output.to(buffer.payload_dtype).contiguous()
-        grad_expert_out = grad_result.new_empty(rows, hidden)
+        compact = buffer.alignment == 1 and buffer.binding.backend.compact_backward
+        grad_expert_out = None if compact else grad_result.new_empty(rows, hidden)
         grad_gemm_out = torch.empty_like(gemm_out)
         # A downstream operation may also consume the routing channel. The
         # backend adds its own contribution in-place, so give it private storage.
@@ -262,26 +266,30 @@ class FusedMoE(FusedOperation):
             grad_recv_weights = extra_grad.to(
                 torch.float32, memory_format=torch.contiguous_format, copy=True
             )
-        dw2 = torch.empty_like(w2) if act_out is not None else None
+        dw2 = torch.empty_like(w2) if act_out is not None and not compact else None
         with buffer.bind():
             with _ep_stage(buffer, "ep_combine_gemm_bwd"):
-                tex.ep_combine_gemm_bwd(
+                product = tex.ep_combine_gemm_bwd(
                     buffer.handle_mem, grad_result, gemm_out, recv_weights, offsets, w2,
                     grad_expert_out, grad_gemm_out, grad_recv_weights, buffer.top_k,
                     buffer.alignment, buffer.topk_idx_dtype, glu_gate_then_up=True,
                     wgrad_input=act_out, weight_grad=dw2, accumulate_weight_grad=False,
                 )  # fmt: skip
+                if compact:
+                    dw2 = product
             del grad_expert_out
-            dw1 = torch.empty_like(w1) if recv_tokens is not None else None
+            dw1 = torch.empty_like(w1) if recv_tokens is not None and not compact else None
             grad_tokens = torch.empty_like(grad_result)
             grad_topk_weights = recv_weights.new_empty(grad_result.size(0), buffer.top_k)
             with _ep_stage(buffer, "ep_dispatch_gemm_bwd"):
-                tex.ep_dispatch_gemm_bwd(
+                product = tex.ep_dispatch_gemm_bwd(
                     buffer.handle_mem, grad_gemm_out, grad_recv_weights, offsets, w1,
                     None, grad_tokens, grad_topk_weights, buffer.top_k,
                     buffer.alignment, buffer.topk_idx_dtype, wgrad_input=recv_tokens,
                     weight_grad=dw1, accumulate_weight_grad=False,
                 )  # fmt: skip
+                if compact:
+                    dw1 = product
         if not ctx.requires_grad:
             grad_tokens = grad_topk_weights = None
         return (

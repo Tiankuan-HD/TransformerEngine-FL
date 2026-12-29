@@ -121,7 +121,7 @@ def supports_moe_group(group, device):
     return group._get_backend(device).name() in ("hccl", "flagcx") and is_moe_available()
 
 
-def _dispatch_matmul(x, weight, name, peers, send, recv, *, transpose=False):
+def _dispatch_matmul(x, weight, name, peers, send, recv, *, transpose=False, save_input=True):
     """Dispatch compact rows to experts for FC1 or the FC2 input gradient."""
     with torch.autocast(device_type=x.device.type, enabled=False):
         output, _, received = _get_torch_npu().npu_alltoallv_gmm(
@@ -132,7 +132,7 @@ def _dispatch_matmul(x, weight, name, peers, send, recv, *, transpose=False):
             send,
             recv,
             trans_gmm_weight=transpose,
-            permute_out_flag=True,
+            permute_out_flag=save_input,
         )
     rows = sum(recv)
     if (
@@ -141,14 +141,14 @@ def _dispatch_matmul(x, weight, name, peers, send, recv, *, transpose=False):
         or output.device != x.device
     ):
         raise RuntimeError("Unexpected MoE dispatch GEMM result")
-    if (
+    if save_input and (
         received is None
         or received.shape != (rows, x.size(1))
         or received.dtype != x.dtype
         or received.device != x.device
     ):
         raise RuntimeError("Unexpected MoE dispatch permute_out")
-    return output, received
+    return output, received if save_input else None
 
 
 def _return_matmul(x, weight, name, peers, send, recv, *, transpose=False):

@@ -53,7 +53,7 @@ class Mc2Limits:
         )
 
 
-def count_rejection(counts, hidden_size, element_size, limits=Mc2Limits()):
+def count_rejection(counts, hidden_size, element_size, limits=Mc2Limits(), alignment=256):
     """Return the first shared rejection for a [source, global expert] host table."""
     if (
         hidden_size <= 0
@@ -74,7 +74,9 @@ def count_rejection(counts, hidden_size, element_size, limits=Mc2Limits()):
     sent, received = splits.sum(1), splits.sum(0)
     max_sent, max_received = sent.max().item(), received.max().item()
     sizes = blocks.sum(0)
-    aligned = ((sizes + 255) // 256 * 256).sum(1).max().item()
+    aligned = max_received
+    if alignment > 1:
+        aligned = ((sizes + alignment - 1) // alignment * alignment).sum(1).max().item()
     row_bytes = hidden_size * element_size
     if sent.min().item() == 0 or received.min().item() == 0:
         reason = "empty_source_or_destination"
@@ -245,7 +247,17 @@ def _native_limits(config, key, extension, backend):
         return None, "unqualified_mc2_stack"
     if key["hidden_dim"] % 128 or key["ffn_dim"] % 128:
         return None, "unaligned_shape_requires_mc2_profile"
-    return Mc2Limits(stack_id=_stack_id(key)), ""
+    # Allow empty peer blocks for EP8 and EP16 on this FlagCX stack.
+    # Each rank must still send and receive at least one row in total.
+    zero_split = (
+        key["backend"] == "flagcx"
+        and key["ep_size"] in (8, 16)
+        and key["dtype"] == "bfloat16"
+        and key["soc"] == "Ascend910_9382"
+        and key["hccl"] == "9.1.0"
+        and key["flagcx"] == "0.14.0rc2.post2.dev28+opt4.20261020"
+    )
+    return Mc2Limits(stack_id=_stack_id(key), zero_split=zero_split), ""
 
 
 def enabled():
@@ -262,7 +274,7 @@ def supports_mc2_spec(config, ffn_dim):
         and peers * local <= 256
         and 2 <= config.top_k <= min(8, peers * local)
         and config.hidden_dim % 128 == ffn_dim % 128 == 0
-        and config.alignment == 256
+        and config.alignment in (1, 256)
     )
 
 
@@ -289,12 +301,9 @@ def local_capabilities(config, ffn_dim, device, tensors):
         for t in tensors
     ):
         return None, "non_nd_or_mixed_operands"
-    from .triton_permutation import unpermute_with_mask_map
-    from .triton_permutation_kernels import _combine_mask_map_rows, _unpermute_kernel_npu
+    from .triton_permutation_kernels import _combine_mc2_rows
 
-    if not callable(unpermute_with_mask_map) or any(
-        kernel is None for kernel in (_combine_mask_map_rows, _unpermute_kernel_npu)
-    ):
+    if _combine_mc2_rows is None:
         return None, "missing_reduction"
     if config.clamp_value is not None:
         from .triton_moe_activation import clamped_swiglu

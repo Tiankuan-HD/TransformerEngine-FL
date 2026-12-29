@@ -6,6 +6,9 @@
 
 from __future__ import annotations
 
+from functools import lru_cache
+
+import numpy as np
 import torch
 import torch.distributed as dist
 
@@ -29,6 +32,10 @@ def _check(name, tensor, shape, dtype, device):
 
 
 def _inverse(order):
+    # The permutation has distinct integer keys. Sorting these exact FP32
+    # values is cheaper than an int64 scatter on Ascend.
+    if order.device.type == "npu" and order.numel() <= 1 << 24:
+        return order.float().argsort()
     inverse = torch.empty_like(order)
     return inverse.scatter_(0, order, torch.arange(order.numel(), device=order.device))
 
@@ -37,10 +44,28 @@ def _starts(counts):
     return counts.cumsum(0) - counts
 
 
+def _source_maps(topk_idx, slot_order):
+    """Source-side permutations depend only on the local routes."""
+    top_k = topk_idx.size(1)
+    # Source order is expert, then token, then top-k slot. Keep the slot
+    # even when its probability is zero so that it receives a gradient.
+    # Every expert ID (0..255) is exact in FP32. Sorting integers on
+    # Ascend falls back to AiCPU, including the duplicate check below.
+    send_order = torch.argsort(topk_idx.flatten().float(), stable=True)
+    send_tokens = send_order // top_k
+    send_inverse = _inverse(send_order)
+    # Match TE's mask permutation: add rows in descending expert order in
+    # FP32. This compact row map also avoids gathering a [T,K,H] tensor.
+    if slot_order is None:
+        slot_order = topk_idx.float().argsort(dim=1, descending=True)
+    rows = send_inverse.view_as(topk_idx).gather(1, slot_order)
+    return send_order, send_tokens, send_inverse, rows.int()
+
+
 class _Route:
     """One dispatch and its inverse. MC2 always sees compact expert rows."""
 
-    def __init__(self, counts, rank, topk_idx, alignment, slot_order=None):
+    def __init__(self, counts, rank, topk_idx, alignment, slot_order=None, *, source=None):
         self.num_tokens, self.top_k = topk_idx.shape
         device = topk_idx.device
         peers = counts.shape[0]
@@ -49,34 +74,36 @@ class _Route:
         self.send, self.recv = send.flatten().tolist(), recv.flatten().tolist()
         self.send_splits, self.recv_splits = send.sum(1).tolist(), recv.sum(1).tolist()
 
-        # Source order is expert, then token, then top-k slot. Keep the slot
-        # even when its probability is zero so that it receives a gradient.
-        # Every expert ID (0..255) is exact in FP32. Sorting integers on
-        # Ascend falls back to AiCPU, including the duplicate check below.
-        self.send_order = torch.argsort(topk_idx.flatten().float(), stable=True)
-        self.send_tokens = self.send_order // self.top_k
-        self.send_inverse = _inverse(self.send_order)
-
-        # Match TE's mask permutation: add rows in descending expert order in
-        # FP32. This compact row map also avoids gathering a [T,K,H] tensor.
-        if slot_order is None:
-            slot_order = topk_idx.float().argsort(dim=1, descending=True)
-        rows = self.send_inverse.view_as(topk_idx).gather(1, slot_order)
-        lengths = rows.new_full((self.num_tokens, 1), self.top_k)
-        self.combine_map = torch.cat((rows, slot_order, lengths), dim=1).int()
+        if source is None:
+            source = _source_maps(topk_idx, slot_order)
+        self.send_order, self.send_tokens, self.send_inverse, self.combine_map = source
 
         # Scalar AlltoAllV receives blocks in (source, expert) order. MC2
         # concatenates blocks in (expert, source) order. Move whole blocks
         # without changing the order of rows within any block.
-        lengths = recv.t().flatten()
-        starts = _starts(recv.flatten()).view_as(recv).t().flatten()
-        compact = torch.arange(sum(self.recv), device="cpu")
-        order = compact + (starts - _starts(lengths)).repeat_interleave(lengths)
-        self.recv_order = order.to(device)
-        self.recv_inverse = _inverse(order).to(device)
+        # Each block has the same length in both orders. Subtracting
+        # its end positions gives the signed shift for every row in it.
+        blocks = recv.numpy()
+        lengths = blocks.T.reshape(-1)
+        ends = blocks.cumsum(dtype=np.int32).reshape(blocks.shape).T.reshape(-1)
+        shift = ends - lengths.cumsum(dtype=np.int32)
+        indices = np.arange(sum(self.recv_splits), dtype=np.int32)
+        order = indices + np.repeat(shift, lengths)
+        reverse = shift.reshape(blocks.T.shape).T.reshape(-1)
+        inverse = indices - np.repeat(reverse, blocks.reshape(-1))
+        self.recv_order = torch.from_numpy(order).to(device, non_blocking=True)
+        self.recv_inverse = torch.from_numpy(inverse).to(device, non_blocking=True)
 
         sizes = recv.sum(0)
         self.empty_experts = (sizes == 0).nonzero(as_tuple=True)[0].tolist()
+        self.sizes = sizes.to(device, non_blocking=True)
+        if alignment == 1:
+            self.rows = sum(self.recv_splits)
+            self.aligned = self.sizes
+            self.offsets = _starts(sizes).to(device, non_blocking=True)
+            self.valid_rows = None
+            self._max_padding = 0
+            return
         aligned = (sizes + alignment - 1) // alignment * alignment
         self.rows = int(aligned.sum())
         # A single cat writes complete expert blocks on Ascend. Keep the
@@ -87,10 +114,10 @@ class _Route:
             if length
         )
         self._max_padding = max((pad for _, pad in self._blocks), default=0)
-        self.sizes = sizes.to(device)
         self.aligned = aligned.to(device)
         self.offsets = _starts(aligned).to(device)
         # Shift each compact expert block by its own preceding padding.
+        compact = torch.arange(sum(self.recv_splits), device="cpu")
         self.valid_rows = (compact + _starts(aligned - sizes).repeat_interleave(sizes)).to(device)
 
     def write_padded(self, output, compact):
@@ -115,48 +142,64 @@ class _Route:
         output.index_copy_(0, self.valid_rows, compact)
 
     def pad(self, compact):
+        if self.valid_rows is None:
+            return compact
         padded = compact.new_empty(self.rows, *compact.shape[1:])
         self.write_padded(padded, compact)
         return padded
 
     def compact(self, padded):
+        if self.valid_rows is None:
+            return padded
         return padded.index_select(0, self.valid_rows)
 
-    def reduce(self, returned):
+    def reduce(self, returned, out=None):
+        width = returned.size(1)
+        if out is None:
+            out = returned.new_empty(self.num_tokens, width)
         if returned.device.type == "npu":
-            from .triton_permutation import unpermute_with_mask_map
+            import triton
 
-            return unpermute_with_mask_map(
-                returned,
-                self.combine_map,
-                None,
-                None,
-                None,
-                self.num_tokens,
-                self.top_k,
-                returned.size(1),
-            )[0]
+            from .triton_permutation_kernels import _combine_mc2_rows
+
+            if self.num_tokens:
+                cols = min(triton.next_power_of_2(width), 4096)
+                grid = (min(768, self.num_tokens * triton.cdiv(width, cols)),)
+                _combine_mc2_rows[grid](
+                    returned.contiguous(),
+                    self.combine_map,
+                    out,
+                    self.num_tokens,
+                    self.top_k,
+                    width,
+                    cols,
+                    enable_fp_fusion=False,
+                )
+            return out
         # Reference path for CPU tests. The caller already applied the scales.
-        output = returned.new_zeros((self.num_tokens, returned.size(1)), dtype=torch.float32)
+        output = returned.new_zeros((self.num_tokens, width), dtype=torch.float32)
         for slot in range(self.top_k):
             output.add_(returned.index_select(0, self.combine_map[:, slot].long()))
-        return output.to(returned.dtype)
+        return out.copy_(output)
 
 
 def _count_routes(topk_idx, experts, valid, device):
-    # The device scatter uses int32. Bound it before the first increment.
-    # Cast to int64 on the host before summing across peers or aligning.
+    # Count in int32 and promote to int64 on the host before summing across peers.
     record = torch.zeros(experts + 3, dtype=torch.int32, device=device)
     slot_order = None
     if valid and 0 < topk_idx.numel() <= torch.iinfo(torch.int32).max:
-        legal = (topk_idx >= 0) & (topk_idx < experts)
-        safe = topk_idx.clamp(0, experts - 1).int()
-        sorted_ids, slot_order = safe.float().sort(dim=1, descending=True)
+        ids = topk_idx.float()
+        sorted_ids, slot_order = ids.sort(dim=1, descending=True)
         unique = (sorted_ids[:, 1:] != sorted_ids[:, :-1]).all()
         record[-3] = topk_idx.numel()
-        record[-1] = legal.all() & unique
-        ids = safe.flatten()
-        record[:-3].scatter_add_(0, ids.long(), torch.ones_like(ids))
+        record[-1] = ((ids >= 0) & (ids < experts)).all() & unique
+        # Unit-width bins avoid a contended scatter. All accepted IDs and
+        # counts are exact in FP32 up to this bound, even for skewed routes.
+        if device.type == "npu" and ids.numel() <= 1 << 24:
+            record[:-3] = torch.histc(ids, bins=experts, min=-0.5, max=experts - 0.5)
+        else:
+            safe = topk_idx.flatten().clamp(0, experts - 1).long()
+            record[:-3].scatter_add_(0, safe, torch.ones_like(safe, dtype=torch.int32))
     return record, slot_order
 
 
@@ -200,7 +243,13 @@ def ep_prepare(
     record, slot_order = _count_routes(topk_idx, peers * local, valid, device)
     record[-2] = int(comm_ok)
     gathered = record.new_empty(peers * record.numel())
-    dist.all_gather_into_tensor(gathered, record, group=group)
+    exchange = dist.all_gather_into_tensor(gathered, record, group=group, async_op=True)
+    # Build only local slot indices while counts are in flight. They carry
+    # no payload and are safe even for out-of-range or duplicate expert IDs.
+    source = None
+    if slot_order is not None and topk_idx.numel() <= 1 << 24:
+        source = _source_maps(topk_idx, slot_order)
+    exchange.wait()
     # MC2 takes host count lists. Finish D2H on this stream before reading
     # the lists or publishing the host receive size to the caller.
     records = gathered.view(peers, -1).cpu()
@@ -209,11 +258,13 @@ def ep_prepare(
         raise MoeOverlapUnsupported("invalid_route_or_layout", stage="prepare", collective=True)
     if not records[:, -2].all():
         raise MoeOverlapUnsupported("invalid_communicator", stage="prepare", collective=True)
-    reason = count_rejection(counts, config.hidden_dim, 2, state.limits or Mc2Limits())
+    reason = count_rejection(
+        counts, config.hidden_dim, 2, state.limits or Mc2Limits(), state.alignment
+    )
     if reason:
         raise MoeOverlapUnsupported(reason, stage="prepare", collective=True)
 
-    route = _Route(counts, group.rank(), topk_idx, state.alignment, slot_order)
+    route = _Route(counts, group.rank(), topk_idx, state.alignment, slot_order, source=source)
     tokens_per_expert.copy_(route.aligned)
     total_recv_tokens.fill_(route.rows)
     if expert_offsets is not None:
@@ -244,12 +295,17 @@ def _prepared(handle_mem, top_k, alignment, index_dtype, offsets, chunk_hidden):
     return state
 
 
-def _activation(x, scales, limit, grad=None):
+@lru_cache(maxsize=16)
+def _activation_stream(device):
+    return torch.npu.Stream(device=device)
+
+
+def _activation(x, scales, limit, grad=None, *, grad_out=None):
     """Use the tiled DSv4 activation for compact low-precision rows on Ascend."""
     if x.device.type == "npu" and limit is not None:
         from .triton_moe_activation import clamped_swiglu
 
-        return clamped_swiglu(x, scales, limit, grad)
+        return clamped_swiglu(x, scales, limit, grad, grad_out=grad_out)
     from transformer_engine.pytorch.ops._common import scaled_swiglu_backward, scaled_swiglu_forward
 
     if grad is None:
@@ -275,7 +331,7 @@ def _exchange(state, x, reverse=False):
     return result.index_select(0, route.recv_order)
 
 
-def _dispatch_gemm(state, x, weight, transpose):
+def _dispatch_gemm(state, x, weight, transpose, *, save_input=True):
     route = state.route
     return npu._dispatch_matmul(
         x.index_select(0, route.send_tokens),
@@ -285,10 +341,11 @@ def _dispatch_gemm(state, x, weight, transpose):
         route.send,
         route.recv,
         transpose=transpose,
+        save_input=save_input,
     )
 
 
-def _return_gemm(state, x, weight, transpose):
+def _return_gemm(state, x, weight, transpose, *, out):
     route, group = state.route, state.config.ep_group
     returned = npu._return_matmul(
         x, weight, state.comm, group.size(), route.send, route.recv, transpose=transpose
@@ -300,7 +357,7 @@ def _return_gemm(state, x, weight, transpose):
         state.payload_dtype,
         state.device,
     )
-    return route.reduce(returned)
+    return route.reduce(returned, out)
 
 
 @torch.no_grad()
@@ -367,8 +424,10 @@ def ep_dispatch_gemm_fwd(
 
     state.payload_started = True
     scales = _exchange(state, topk_weights)
-    gemm, received = _dispatch_gemm(state, tokens, weight, transpose=True)
-    recv_tokens = route.pad(received)
+    gemm, received = _dispatch_gemm(
+        state, tokens, weight, transpose=True, save_input=getattr(state, "save_input", True)
+    )
+    recv_tokens = route.pad(received) if received is not None else None
     del received
     act_out = route.pad(_activation(gemm, scales, config.clamp_value))
     return recv_tokens, route.pad(scales), route.pad(gemm), act_out
@@ -406,15 +465,19 @@ def ep_combine_gemm_fwd(
     _check("result", result, (route.num_tokens, hidden), state.payload_dtype, device)
     if expert_out is not None:
         raise ValueError("MC2 does not materialize expert_out")
-    result.copy_(_return_gemm(state, route.compact(gemm_in), weight, transpose=True))
+    _return_gemm(state, route.compact(gemm_in), weight, transpose=True, out=result)
 
 
 def _check_wgrad(state, weight, x, dw, accumulate, *other_buffers):
-    if dw is None:
-        if x is not None or accumulate:
+    if x is None:
+        if dw is not None or accumulate:
             raise ValueError("wgrad_input and accumulation require a weight_grad buffer")
         return
     _check("wgrad_input", x, (state.route.rows, weight.size(2)), state.payload_dtype, state.device)
+    if dw is None:
+        if state.alignment != 1 or accumulate:
+            raise ValueError("wgrad_input and accumulation require a weight_grad buffer")
+        return
     if dw.dtype not in (state.payload_dtype, torch.float32):
         raise TypeError(f"weight_grad must be {state.payload_dtype} or FP32")
     _check("weight_grad", dw, weight.shape, dw.dtype, state.device)
@@ -429,10 +492,13 @@ def _check_wgrad(state, weight, x, dw, accumulate, *other_buffers):
 
 
 def _weight_grad(route, grad, x, dw, accumulate):
-    if dw is None:
+    if x is None:
         return
     compact = route.compact(x)
     product = npu._weight_gradient(grad, compact, route.sizes, route.empty_experts)
+    if dw is None:
+        # Compact backward hands the fresh grouped GEMM result to autograd.
+        return product
     _check("weight_gradient_product", product, dw.shape, grad.dtype, grad.device)
     if accumulate:
         dw.add_(product)
@@ -487,7 +553,8 @@ def ep_combine_gemm_bwd(
     _check("grad_result", grad_result, (route.num_tokens, hidden), state.payload_dtype, device)
     _check("gemm_out", gemm_out, (rows, 2 * ffn), state.payload_dtype, device)
     _check("recv_topk_weights", recv_topk_weights, (rows,), torch.float32, device)
-    _check("grad_expert_out", grad_expert_out, (rows, hidden), state.payload_dtype, device)
+    if grad_expert_out is not None:
+        _check("grad_expert_out", grad_expert_out, (rows, hidden), state.payload_dtype, device)
     _check("grad_gemm_out", grad_gemm_out, (rows, 2 * ffn), state.payload_dtype, device)
     _check("grad_recv_topk_weights", grad_recv_topk_weights, (rows,), torch.float32, device)
     _check_wgrad(
@@ -506,17 +573,61 @@ def ep_combine_gemm_bwd(
     )
 
     grad_act, grad_y = _dispatch_gemm(state, grad_result, weight, transpose=False)
-    route.write_padded(grad_expert_out, grad_y)
-    _weight_grad(route, grad_y, wgrad_input, weight_grad, accumulate_weight_grad)
+    if grad_expert_out is not None:
+        route.write_padded(grad_expert_out, grad_y)
+    # dZ and dP only depend on dAct. MC2 has also produced dY, so the FC2
+    # weight gradient can use the matrix cores while the activation uses
+    # the vector cores. Both output buffers live on the caller stream.
+    if (
+        device.type == "npu"
+        and route.valid_rows is None
+        and config.clamp_value is not None
+        and wgrad_input is not None
+        and grad_expert_out is None
+    ):
+        main = torch.npu.current_stream(device)
+        side = _activation_stream(device)
+        side.wait_stream(main)
+        try:
+            with torch.npu.stream(side):
+                for tensor in (
+                    grad_act,
+                    gemm_out,
+                    recv_topk_weights,
+                    grad_gemm_out,
+                    grad_recv_topk_weights,
+                ):
+                    tensor.record_stream(side)
+                _, grad_scales = _activation(
+                    gemm_out,
+                    recv_topk_weights,
+                    config.clamp_value,
+                    grad_act,
+                    grad_out=grad_gemm_out,
+                )
+                grad_recv_topk_weights.add_(grad_scales)
+            return _weight_grad(route, grad_y, wgrad_input, weight_grad, accumulate_weight_grad)
+        finally:
+            main.wait_stream(side)
+    dw = _weight_grad(route, grad_y, wgrad_input, weight_grad, accumulate_weight_grad)
     del grad_y
     grad_z, grad_scales = _activation(
-        route.compact(gemm_out), route.compact(recv_topk_weights), config.clamp_value, grad_act
+        route.compact(gemm_out),
+        route.compact(recv_topk_weights),
+        config.clamp_value,
+        grad_act,
+        grad_out=grad_gemm_out if route.valid_rows is None else None,
     )
-    route.write_padded(grad_gemm_out, grad_z)
+    if grad_z is not grad_gemm_out:
+        route.write_padded(grad_gemm_out, grad_z)
     # The fuser owns this buffer and may already have accumulated contributions
     # from other consumers. Each slot is unique, including zero-weight routes.
-    grad_scales.add_(route.compact(grad_recv_topk_weights))
-    grad_recv_topk_weights.index_copy_(0, route.valid_rows, grad_scales)
+    if route.valid_rows is None:
+        grad_recv_topk_weights.add_(grad_scales)
+    else:
+        grad_scales.add_(route.compact(grad_recv_topk_weights))
+        grad_recv_topk_weights.index_copy_(0, route.valid_rows, grad_scales)
+    return dw
 
 
 @torch.no_grad()
@@ -572,8 +683,27 @@ def ep_dispatch_gemm_bwd(
     )
 
     grad_z = route.compact(grad_gemm_out)
-    _weight_grad(route, grad_z, wgrad_input, weight_grad, accumulate_weight_grad)
-    grad_tokens.copy_(_return_gemm(state, grad_z, weight, transpose=False))
+    side = None
+    if (
+        device.type == "npu"
+        and route.valid_rows is None
+        and wgrad_input is not None
+        and weight_grad is None
+    ):
+        main = torch.npu.current_stream(device)
+        side = _activation_stream(device)
+        side.wait_stream(main)
+        with torch.npu.stream(side):
+            for tensor in (grad_z, wgrad_input, route.sizes):
+                tensor.record_stream(side)
+            dw = _weight_grad(route, grad_z, wgrad_input, weight_grad, accumulate_weight_grad)
+            dw.record_stream(main)
+    else:
+        dw = _weight_grad(route, grad_z, wgrad_input, weight_grad, accumulate_weight_grad)
+    _return_gemm(state, grad_z, weight, transpose=False, out=grad_tokens)
     # Every rank participates, including ranks whose local Router is frozen.
     returned = _exchange(state, route.compact(grad_recv_topk_weights), reverse=True)
     grad_topk_weights.copy_(returned.index_select(0, route.send_inverse).view_as(grad_topk_weights))
+    if side is not None:
+        main.wait_stream(side)
+    return dw

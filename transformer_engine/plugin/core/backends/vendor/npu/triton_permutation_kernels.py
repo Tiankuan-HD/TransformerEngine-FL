@@ -427,6 +427,30 @@ def _gather_permutation_rows(
 
 
 @triton.jit(do_not_specialize=["num_tokens"])
+def _combine_mc2_rows(
+    inp,
+    row_map,
+    output,
+    num_tokens,
+    TOP_K: tl.constexpr,
+    HIDDEN: tl.constexpr,
+    COLS: tl.constexpr,
+):
+    # Preflight guarantees K distinct routes, including zero-weight ones.
+    # Keep the original mask permutation's FP32 sum in descending expert order.
+    tiles: tl.constexpr = tl.cdiv(HIDDEN, COLS)
+    for task in range(tl.program_id(0), num_tokens * tiles, tl.num_programs(0)):
+        token = (task // tiles).to(tl.int64)
+        cols = (task % tiles) * COLS + tl.arange(0, COLS)
+        acc = tl.full((COLS,), 0.0, tl.float32)
+        for slot in tl.range(TOP_K):
+            idx = tl.load(row_map + token * TOP_K + slot).to(tl.int64)
+            values = tl.load(inp + idx * HIDDEN + cols, cols < HIDDEN, 0.0)
+            acc += values.to(tl.float32)
+        tl.store(output + token * HIDDEN + cols, acc, cols < HIDDEN)
+
+
+@triton.jit(do_not_specialize=["num_tokens"])
 def _combine_mask_map_rows(
     inp,
     row_map,

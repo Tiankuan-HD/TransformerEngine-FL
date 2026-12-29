@@ -50,6 +50,7 @@ def register_builtins(registry) -> None:
         enabled=moe_capabilities.enabled,
         supports_group=supports_moe_group,
         local_capabilities=moe_capabilities.local_capabilities,
+        compact_backward=True,
     )
 
     is_avail = backend.is_available
