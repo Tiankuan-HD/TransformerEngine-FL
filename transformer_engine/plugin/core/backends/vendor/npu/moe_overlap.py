@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+import logging
+import os
 from functools import lru_cache
 
 import numpy as np
@@ -14,6 +16,17 @@ import torch.distributed as dist
 
 from . import npu
 from .moe_capabilities import Mc2Limits, count_rejection
+
+_JOINT_COUNT = os.getenv("DSV4_JOINT_COUNT") == "1"
+
+
+@lru_cache(maxsize=1)
+def _warn_joint_count():
+    """Report the missing preflight contract on first use, never at plugin import."""
+    logging.getLogger(__name__).warning(
+        "DSV4_JOINT_COUNT requires a public EP preflight with route counts. "
+        "This TE version exchanges counts separately in ep_prepare."
+    )
 
 
 def _matches(tensor, shape, dtype, device):
@@ -62,6 +75,22 @@ def _source_maps(topk_idx, slot_order):
     return send_order, send_tokens, send_inverse, rows.int()
 
 
+def _upload_route(device, *arrays):
+    """Transfer all compact routing tables together with 512-byte aligned views."""
+    alignment = 512  # NPU group-list and index buffer alignment, in bytes.
+    spans = [(a.nbytes + alignment - 1) // alignment * alignment for a in arrays]
+    host = np.zeros(sum(spans), dtype=np.uint8)
+    offset = 0
+    for array, span in zip(arrays, spans):
+        host[offset : offset + array.nbytes] = array.view(np.uint8)
+        offset += span
+    data = torch.from_numpy(host).to(device, non_blocking=True)
+    return tuple(
+        part[: a.nbytes].view(torch.from_numpy(a).dtype)
+        for part, a in zip(data.split(spans), arrays)
+    )
+
+
 class _Route:
     """One dispatch and its inverse. MC2 always sees compact expert rows."""
 
@@ -91,16 +120,22 @@ class _Route:
         order = indices + np.repeat(shift, lengths)
         reverse = shift.reshape(blocks.T.shape).T.reshape(-1)
         inverse = indices - np.repeat(reverse, blocks.reshape(-1))
-        self.recv_order = torch.from_numpy(order).to(device, non_blocking=True)
-        self.recv_inverse = torch.from_numpy(inverse).to(device, non_blocking=True)
-
         sizes = recv.sum(0)
         self.empty_experts = (sizes == 0).nonzero(as_tuple=True)[0].tolist()
-        self.sizes = sizes.to(device, non_blocking=True)
+        offsets = _starts(sizes) if alignment == 1 else None
+        if device.type == "npu" and offsets is not None:
+            self.sizes, self.offsets, self.recv_order, self.recv_inverse = _upload_route(
+                device, sizes.numpy(), offsets.numpy(), order, inverse
+            )
+        else:
+            self.recv_order = torch.from_numpy(order).to(device, non_blocking=True)
+            self.recv_inverse = torch.from_numpy(inverse).to(device, non_blocking=True)
+            self.sizes = sizes.to(device, non_blocking=True)
+            if offsets is not None:
+                self.offsets = offsets.to(device, non_blocking=True)
         if alignment == 1:
             self.rows = sum(self.recv_splits)
             self.aligned = self.sizes
-            self.offsets = _starts(sizes).to(device, non_blocking=True)
             self.valid_rows = None
             self._max_padding = 0
             return
@@ -203,6 +238,20 @@ def _count_routes(topk_idx, experts, valid, device):
     return record, slot_order
 
 
+def _gather_routes(group, record, topk_idx, slot_order):
+    """Build only local permutations while the EP route counts are in flight."""
+    gathered = record.new_empty(group.size() * record.numel())
+    work = dist.all_gather_into_tensor(gathered, record, group=group, async_op=True)
+    source = None
+    try:
+        if slot_order is not None and topk_idx.numel() <= 1 << 24:
+            source = _source_maps(topk_idx, slot_order)
+    finally:
+        if work.wait() is False:
+            raise RuntimeError("EP count exchange failed")
+    return gathered.view(group.size(), -1).cpu(), source
+
+
 def ep_prepare(
     handle_mem,
     topk_idx,
@@ -221,6 +270,8 @@ def ep_prepare(
     peers = group.size()
     if state.payload_started or hasattr(state, "route"):
         raise RuntimeError("An EP handle cannot prepare another dispatch")
+    if _JOINT_COUNT:
+        _warn_joint_count()
     # A communicator lookup can be collective. Enter it once, after the common
     # preflight. An explicit refusal joins the counts vote. Transport errors abort.
     comm = npu._communicator(group, device)
@@ -242,17 +293,7 @@ def ep_prepare(
     )
     record, slot_order = _count_routes(topk_idx, peers * local, valid, device)
     record[-2] = int(comm_ok)
-    gathered = record.new_empty(peers * record.numel())
-    exchange = dist.all_gather_into_tensor(gathered, record, group=group, async_op=True)
-    # Build only local slot indices while counts are in flight. They carry
-    # no payload and are safe even for out-of-range or duplicate expert IDs.
-    source = None
-    if slot_order is not None and topk_idx.numel() <= 1 << 24:
-        source = _source_maps(topk_idx, slot_order)
-    exchange.wait()
-    # MC2 takes host count lists. Finish D2H on this stream before reading
-    # the lists or publishing the host receive size to the caller.
-    records = gathered.view(peers, -1).cpu()
+    records, source = _gather_routes(group, record, topk_idx, slot_order)
     counts = records[:, :-3].long()
     if not records[:, -1].all() or not torch.equal(counts.sum(1), records[:, -3].long()):
         raise MoeOverlapUnsupported("invalid_route_or_layout", stage="prepare", collective=True)
