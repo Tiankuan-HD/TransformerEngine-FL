@@ -62,6 +62,8 @@ def adam_param_remainder(
     tensor_lists, lr, beta1, beta2, epsilon, step, mode, bias_correction, weight_decay
 ):
     """Update TE's five tensor lists in place without full-size FP32 master buffers."""
+    from transformer_engine import te_platform
+
     if len(tensor_lists) != 5 or any(len(t) != len(tensor_lists[0]) for t in tensor_lists):
         raise ValueError("NPU remainder Adam expects five tensor lists of equal length")
     if mode not in (0, 1) or step < 1:
@@ -94,7 +96,7 @@ def adam_param_remainder(
             continue
         block = 1024
         grid = (min(triton.cdiv(n, block), 65535),)
-        with torch.npu.device(param.device):
+        with te_platform().device(param.device):
             _adam_param_remainder_kernel[grid](
                 grad,
                 param,

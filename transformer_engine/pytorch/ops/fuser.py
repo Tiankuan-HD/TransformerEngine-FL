@@ -92,6 +92,10 @@ class _OperationFuserAutogradFunction(torch.autograd.Function):
 
         # Operation autograd contexts
         basic_op_ctxs = [OperationContext() for _ in range(fuser._num_basic_ops)]
+        # The first op may require dW even when the caller does not require dX.
+        # Intermediate tensors inside this autograd Function lack that signal.
+        if basic_op_ctxs:
+            basic_op_ctxs[0].pipeline_input_requires_grad = input_.requires_grad
 
         # Mark input tensors as not deletable in backward
         for tensor in (input_,) + params_and_extra_inputs:

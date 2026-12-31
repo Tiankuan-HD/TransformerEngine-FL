@@ -3,15 +3,17 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from threading import RLock
+from types import SimpleNamespace
 
 import torch
 
 try:
     import torch_npu
-except ImportError:
-    pass
+except (ImportError, OSError):
+    torch_npu = None
 
-from types import SimpleNamespace
+_TRITON_DRIVER_LOCK = RLock()
 
 
 def _noop(*args, **kwargs):
@@ -41,30 +43,37 @@ _PATCH_CALLS: list[tuple[object, str, Callable[..., object]]] = [
     (torch.cuda.nvtx, "range_push", _noop),
     (torch.cuda.nvtx, "range_pop", _noop),
     # TODO: Add other patches for NPU.
-]
+] if hasattr(torch_npu, "npu") else []
 
 
 def _patch_triton_cuda_probe() -> None:
-    """Keep older transfer_to_npu releases from advertising the NPU as CUDA to Triton."""
+    """Resolve transfer_to_npu's false CUDA match without changing driver probes."""
+    if not hasattr(torch, "npu"):
+        return
     if torch.version.cuda is not None or torch.cuda.is_available is not torch.npu.is_available:
         return
     try:
         from triton.backends import backends
-    except ImportError:
+        from triton.runtime import driver
+    except (ImportError, OSError):
         return
 
     if "nvidia" not in backends or "ascend" not in backends:
         return
-    cuda = backends["nvidia"].driver
-    if cuda.is_active() and backends["ascend"].driver.is_active():
-        cuda.is_active = staticmethod(lambda: False)
+    with _TRITON_DRIVER_LOCK:
+        # FlagTree 3.5 lazily caches the default separately from any explicit active driver.
+        if not hasattr(driver, "_default") or driver._default is not None:
+            return
+        active = {name for name, backend in backends.items() if backend.driver.is_active()}
+        if active == {"nvidia", "ascend"}:
+            driver._default = backends["ascend"].driver()
 
 
 def apply_patch() -> None:
     """Apply NPU Python-side patches (idempotent, best-effort)."""
+    if torch_npu is None or (torch.version.cuda is not None and torch.cuda.is_available()):
+        return
     try:
-        import torch_npu
-
         if not torch_npu.npu.is_available():
             return
 

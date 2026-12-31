@@ -648,6 +648,12 @@ def is_glu_activation(activation_op) -> bool:
 
 def validate_grouped_mlp_dims(fc1, activation_op, fc2) -> None:
     """Validate FC1 / activation / FC2 dimensions for fused grouped MLP."""
+    if isinstance(activation_op, ScaledSwiGLU) and (
+        activation_op.clamp_value is not None or activation_op.preserve_fp32_scales
+    ):
+        raise ValueError("Fused grouped MLP cannot preserve scaled SwiGLU clamp or FP32 scales")
+    if fc1.split_alignment is not None or fc2.split_alignment is not None:
+        raise ValueError("Fused quantized grouped MLP does not support aligned dense weights")
     if fc1.in_features % 64 != 0 or fc1.out_features % 64 != 0:
         raise ValueError(
             f"Unsupported dims for FC1 (num_groups={fc1.num_groups}, "

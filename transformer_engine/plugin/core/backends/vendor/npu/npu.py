@@ -1006,7 +1006,49 @@ class NPUBackend(TEFLBackendBase):
         opt = _get_tenpu_optimizers()
         opt.multi_tensor_scale(chunk_size, noop_flag, tensor_lists, scale)
 
-    # NPU backend adaptation: keep the tensor scale on device and use ACLNN AMP foreach.
+    @staticmethod
+    def _check_write_targets(tensors, *, read_only=()):
+        """Check writes and buffers still needed by later groups without device reads."""
+        spans = []
+        for tensor in tensors:
+            size = tensor.numel()
+            if not size:
+                continue
+            if torch.is_grad_enabled() and tensor.requires_grad:
+                base = tensor._base
+                if tensor.is_leaf or (base is not None and base.is_leaf and base.requires_grad):
+                    raise ValueError("Cannot write to a leaf tensor requiring gradients")
+            if tensor.is_inference() and not torch.is_inference_mode_enabled():
+                raise ValueError("Cannot write to an inference tensor outside inference mode")
+            if not tensor.is_contiguous():
+                size = 1
+                for stride, dim in sorted(zip(tensor.stride(), tensor.shape)):
+                    if dim > 1:
+                        if stride < size:
+                            raise ValueError("Output tensor has overlapping elements")
+                        size += (dim - 1) * stride
+            if len(tensors) == 1 and not read_only:
+                return
+            start = tensor.data_ptr()
+            spans.append((start, start + size * tensor.element_size(), True))
+        for tensor in read_only:
+            if not tensor.numel():
+                continue
+            start = tensor.data_ptr()
+            size = tensor.numel() if tensor.is_contiguous() else 1 + sum(
+                (dim - 1) * stride for dim, stride in zip(tensor.shape, tensor.stride())
+            )
+            spans.append((start, start + size * tensor.element_size(), False))
+        # Disjoint slices of a shared buffer are common. Two readers may also
+        # share storage, but an overlapping writer could corrupt a later read.
+        write_end = read_end = 0
+        for start, end, write in sorted(spans):
+            if start < write_end or (write and start < read_end):
+                raise ValueError("Output buffers must not overlap other live buffers")
+            if write:
+                write_end = end
+            else:
+                read_end = max(read_end, end)
 
     @torch.no_grad()
     def multi_tensor_scale_tensor(
@@ -1016,6 +1058,7 @@ class NPUBackend(TEFLBackendBase):
         tensor_lists: List[List[torch.Tensor]],
         scale: torch.Tensor,
     ) -> None:
+        """Scale gradients once on device. The overflow flag reports non-finite inputs."""
         if len(tensor_lists) != 2:
             raise AssertionError("tensor_lists must contain 2 lists")
 
@@ -1024,27 +1067,49 @@ class NPUBackend(TEFLBackendBase):
         if len(inputs) != len(outputs):
             raise AssertionError("input/output tensor counts must match")
 
-        valid_pairs = [(x, y) for x, y in zip(inputs, outputs) if x.numel() > 0]
+        if not isinstance(scale, torch.Tensor) or scale.dtype != torch.float32:
+            raise TypeError("scale must be an FP32 tensor")
+        if not isinstance(noop_flag, torch.Tensor) or noop_flag.dtype not in (
+            torch.int32, torch.float32
+        ):
+            raise TypeError("noop_flag must be an int32 or FP32 tensor")
+        if scale.numel() != 1 or noop_flag.numel() != 1 or scale.device != noop_flag.device:
+            raise ValueError("scale and noop_flag must be single elements on the same device")
+        if scale.layout != torch.strided or noop_flag.layout != torch.strided:
+            raise ValueError("scale and noop_flag must be dense tensors")
+
+        valid_pairs = []
+        dtypes = (torch.float32, torch.float16, torch.bfloat16)
+        for i, (x, y) in enumerate(zip(inputs, outputs)):
+            if not isinstance(x, torch.Tensor) or not isinstance(y, torch.Tensor):
+                raise TypeError(f"Expected tensors at index {i}")
+            if x.shape != y.shape or x.device != scale.device or y.device != scale.device:
+                raise ValueError(f"Mismatched input/output shape or device at index {i}")
+            if x.dtype not in dtypes or y.dtype not in dtypes:
+                raise TypeError(f"Expected FP16, BF16 or FP32 tensors at index {i}")
+            if x.layout != torch.strided or y.layout != torch.strided:
+                raise ValueError(f"Expected dense tensors at index {i}")
+            if x.numel():
+                valid_pairs.append((x, y))
 
         if not valid_pairs:
             return
 
+        self._check_write_targets([noop_flag, *(y for _, y in valid_pairs)], read_only=(scale,))
         found_inf = noop_flag.to(torch.float32)
-
         common_dtype = valid_pairs[0][0].dtype
-        need_fp32_temp = any(
-            x.dtype != common_dtype or y.dtype != common_dtype for x, y in valid_pairs
+        # Keep MG's in-place clipping path allocation-free for the gradients.
+        # Snapshot other inputs before any output write, including cross-list aliases.
+        direct = all(
+            x is y and x.dtype == common_dtype and x.is_contiguous() for x, y in valid_pairs
         )
-
-        if need_fp32_temp:
-            grads = [x.to(dtype=torch.float32, copy=True) for x, _ in valid_pairs]
-
-        else:
-            for x, y in valid_pairs:
-                if x is not y:
-                    y.copy_(x)
-
+        if direct:
             grads = [y for _, y in valid_pairs]
+        else:
+            grads = [
+                x.to(dtype=torch.float32, memory_format=torch.contiguous_format, copy=True)
+                for x, _ in valid_pairs
+            ]
 
         torch._amp_foreach_non_finite_check_and_unscale_(
             grads,
@@ -1052,11 +1117,12 @@ class NPUBackend(TEFLBackendBase):
             scale,
         )
 
-        if need_fp32_temp:
+        if not direct:
             for grad, (_, y) in zip(grads, valid_pairs):
                 y.copy_(grad)
 
-        noop_flag.copy_(found_inf)
+        if found_inf is not noop_flag:
+            noop_flag.copy_(found_inf)
 
     def multi_tensor_l2norm(
         self,
@@ -1507,6 +1573,17 @@ class NPUBackend(TEFLBackendBase):
     # ===================== Discrete GroupedTensor GEMM adaptation =====================
 
     @staticmethod
+    def _empty_grouped_rows(grouped_tensor):
+        # TE can reserve nonzero capacity for all-zero splits. Only consult
+        # existing host metadata, never materialize device splits on the host.
+        shapes = getattr(grouped_tensor, "tensor_shapes", None)
+        return (
+            shapes is not None
+            and len(shapes) == grouped_tensor.num_tensors
+            and all(shape[0] == 0 for shape in shapes)
+        )
+
+    @staticmethod
     def _dense_grouped_tensor_parts(
         grouped_tensor: Any,
         name: str,
@@ -1546,7 +1623,7 @@ class NPUBackend(TEFLBackendBase):
         if logical_shape is None or len(logical_shape) != 2:
             raise ValueError(f"{name}.logical_shape must be two-dimensional")
         logical_shape = (int(logical_shape[0]), int(logical_shape[1]))
-        if logical_shape[0] < 0 or logical_shape[1] <= 0:
+        if min(logical_shape) < 0:
             raise ValueError(f"Invalid {name}.logical_shape: {logical_shape}")
         if data.numel() != logical_shape[0] * logical_shape[1]:
             raise ValueError(
@@ -1571,11 +1648,14 @@ class NPUBackend(TEFLBackendBase):
         else:
             if not isinstance(first_dims, torch.Tensor):
                 raise TypeError(f"{name}.first_dims must be a torch.Tensor or None")
-            if first_dims.dtype != torch.int64 or first_dims.numel() != num_tensors:
+            if first_dims.dtype != torch.int64 or first_dims.shape != (num_tensors,):
                 raise ValueError(f"{name}.first_dims must be int64 with {num_tensors} elements")
             if first_dims.device != data.device:
                 raise ValueError(f"{name}.first_dims and rowwise_data must share a device")
             group_sizes = first_dims.contiguous().view(-1)
+            if NPUBackend._empty_grouped_rows(grouped_tensor):
+                data = data.view(-1)[:0]
+                logical_shape = (0, logical_shape[1])
 
         return data.view(logical_shape), logical_shape, group_sizes, num_tensors
 
@@ -1593,8 +1673,8 @@ class NPUBackend(TEFLBackendBase):
                 raise TypeError(f"{name} must be a torch.Tensor")
             if coefficient.device != device:
                 raise ValueError(f"{name} must be on {device}, got {coefficient.device}")
-            if coefficient.dtype != torch.float32:
-                raise TypeError(f"{name} must have dtype torch.float32")
+            if coefficient.dtype != torch.float32 or coefficient.layout != torch.strided:
+                raise TypeError(f"{name} must be a dense FP32 tensor")
             if coefficient.numel() not in (1, num_tensors):
                 raise ValueError(
                     f"{name} must contain 1 or {num_tensors} values, got {coefficient.numel()}"
@@ -1603,41 +1683,70 @@ class NPUBackend(TEFLBackendBase):
             raise ValueError("alpha and beta must contain the same number of values")
         return alpha.reshape(-1), beta.reshape(-1)
 
+    def _validate_grouped_bias(self, bias, bias_scale, num_tensors, d_shape, device, dtype):
+        """Validate the whole bias epilogue before launching a GEMM or updating D."""
+        if bias is None:
+            if bias_scale is not None:
+                raise ValueError("bias_scale requires bias")
+            return None
+        data, shape, _, _ = self._dense_grouped_tensor_parts(bias, "bias", num_tensors)
+        rows, cols = d_shape
+        if data.device != device or data.dtype != dtype or shape != (num_tensors, cols):
+            raise ValueError("bias must have one row per group and match D's width, device and dtype")
+        if bias_scale is not None and (
+            not isinstance(bias_scale, torch.Tensor)
+            or bias_scale.device != device
+            or bias_scale.dtype != torch.float32
+            or bias_scale.layout != torch.strided
+            or bias_scale.numel() != rows
+        ):
+            raise ValueError(f"bias_scale must be FP32 on {device} with {rows} elements")
+        return data
+
     @staticmethod
     def _write_packed_grouped_output(
         destination: torch.Tensor,
         product: torch.Tensor,
-        group_sizes: torch.Tensor,
-        alpha: torch.Tensor,
-        beta: torch.Tensor,
+        group_sizes: Optional[torch.Tensor],
+        alpha: Optional[torch.Tensor],
+        beta: Optional[torch.Tensor],
+        bias: Optional[torch.Tensor] = None,
+        bias_scale: Optional[torch.Tensor] = None,
     ) -> None:
-        """Apply TE alpha/beta semantics and update a packed grouped destination."""
-
+        """Finish the packed epilogue before the only write to the caller's buffer."""
         if product.numel() != destination.numel():
             raise RuntimeError(
                 "Unexpected NPU grouped GEMM output size: "
                 f"expected {destination.numel()} elements, got {product.numel()}"
             )
-        destination_2d = destination.view(destination.shape[0], -1)
-        product_2d = product.reshape_as(destination_2d)
+        if destination.numel() == 0:
+            return
+        rows = destination.shape[0]
+        result = product.reshape_as(destination)
 
         def expand(values: torch.Tensor) -> torch.Tensor:
             if values.numel() == 1:
                 return values.reshape(())
-            return torch.repeat_interleave(
-                values,
-                group_sizes,
-                output_size=destination_2d.shape[0],
-            ).view(-1, 1)
+            return torch.repeat_interleave(values, group_sizes, output_size=rows).view(rows, 1)
 
-        combined = product_2d.float() * expand(alpha)
-        beta_expanded = expand(beta)
-        destination_term = destination_2d.float() * beta_expanded
-        destination_term.masked_fill_(beta_expanded == 0, 0.0)
-        combined = combined + destination_term
-        destination_2d.copy_(combined.to(destination.dtype))
+        if alpha is not None:
+            multiplier = expand(beta)
+            # D may be uninitialized (including NaNs) when beta is zero.
+            old = torch.where(multiplier == 0, 0.0, destination.float())
+            result = result.float() * expand(alpha) + old * multiplier
+        if bias is not None:
+            expanded = torch.repeat_interleave(bias.float(), group_sizes, dim=0, output_size=rows)
+            if bias_scale is not None:
+                expanded = expanded * bias_scale.reshape(rows, 1)
+            # Preserve the original rounding between the GEMM and bias addition.
+            result = result.to(destination.dtype).float() + expanded
+        destination.copy_(result)
 
-    def te_general_grouped_gemm_for_discrete_in(
+    def te_general_grouped_gemm_for_discrete_in(self, *args, **kwargs):
+        """Preserve the variadic TE extension ABI and bind the dense NPU arguments locally."""
+        return self._grouped_gemm_for_discrete_in(*args, **kwargs)
+
+    def _grouped_gemm_for_discrete_in(
         self,
         A: List[torch.Tensor],
         transa: bool,
@@ -1687,13 +1796,16 @@ class NPUBackend(TEFLBackendBase):
                 raise ValueError(f"A[{index}] must be contiguous")
         if d_data.device != b_data.device or d_data.dtype != input_dtype:
             raise ValueError("B and D must have the same NPU device and dtype")
+        self._check_write_targets([d_data])
 
         alpha, beta = self._validate_dense_grouped_coefficients(
             alpha, beta, b_data.device, num_tensors
         )
         b_rows, b_cols = b_shape
         d_rows, d_cols = d_shape
-        torch_npu = _get_torch_npu()
+        bias_data = self._validate_grouped_bias(
+            bias, bias_scale, num_tensors, d_shape, d_data.device, d_data.dtype
+        )
 
         if layout in ("TN", "NN"):
             weight_rows, weight_cols = map(int, A[0].shape)
@@ -1705,14 +1817,14 @@ class NPUBackend(TEFLBackendBase):
                 raise ValueError(
                     f"Invalid {layout} shapes: A[0]={tuple(A[0].shape)}, B={b_shape}, D={d_shape}"
                 )
-            if b_rows == 0:
+            if not b_data.numel() or not d_data.numel():
                 product = torch.zeros_like(d_data)
             elif num_tensors == 1:
                 weight = A[0].transpose(0, 1) if layout == "TN" else A[0]
                 product = torch.matmul(b_data, weight)
             else:
                 weights = [tensor.transpose(0, 1) for tensor in A] if layout == "TN" else A
-                product = torch_npu.npu_grouped_matmul(
+                product = _get_torch_npu().npu_grouped_matmul(
                     [b_data],
                     weights,
                     group_list=b_group_sizes,
@@ -1737,7 +1849,7 @@ class NPUBackend(TEFLBackendBase):
                     f"Invalid NT output: expected D group shape {(b_cols, a_cols)}, "
                     f"got {(output_rows, d_cols)}"
                 )
-            if b_rows == 0:
+            if not b_data.numel() or not d_data.numel():
                 product = torch.zeros(
                     (num_tensors, output_rows, a_cols),
                     dtype=torch.float32,
@@ -1757,7 +1869,7 @@ class NPUBackend(TEFLBackendBase):
                     dtype=torch.int64,
                     device=b_data.device,
                 )
-                torch_npu.npu_grouped_matmul_add_(
+                _get_torch_npu().npu_grouped_matmul_add_(
                     product,
                     b_data,
                     packed_a,
@@ -1765,42 +1877,16 @@ class NPUBackend(TEFLBackendBase):
                 )
             product = product.view(d_shape)
 
-        self._write_packed_grouped_output(d_data, product, d_group_sizes, alpha, beta)
-
-        if bias_scale is not None and bias is None:
-            raise ValueError("bias_scale requires bias")
-        if bias is not None:
-            bias_data, bias_shape, _, _ = self._dense_grouped_tensor_parts(
-                bias, "bias", num_tensors
-            )
-            if bias_data.device != d_data.device or bias_data.dtype != d_data.dtype:
-                raise ValueError("bias must have the same device and dtype as D")
-            if bias_shape != (num_tensors, d_cols):
-                raise ValueError(
-                    f"bias must have logical shape {(num_tensors, d_cols)}, got {bias_shape}"
-                )
-            expanded_bias = torch.repeat_interleave(
-                bias_data.view(num_tensors, d_cols).float(),
-                d_group_sizes,
-                dim=0,
-                output_size=d_rows,
-            )
-            if bias_scale is not None:
-                if (
-                    not isinstance(bias_scale, torch.Tensor)
-                    or bias_scale.device != d_data.device
-                    or bias_scale.dtype != torch.float32
-                    or bias_scale.numel() != d_rows
-                ):
-                    raise ValueError(
-                        f"bias_scale must be FP32 on {d_data.device} with {d_rows} elements"
-                    )
-                expanded_bias = expanded_bias * bias_scale.view(d_rows, 1)
-            d_data.copy_((d_data.float() + expanded_bias).to(d_data.dtype))
-
+        self._write_packed_grouped_output(
+            d_data, product, d_group_sizes, alpha, beta, bias_data, bias_scale
+        )
         return D
 
-    def te_general_grouped_gemm_for_discrete_out(
+    def te_general_grouped_gemm_for_discrete_out(self, *args, **kwargs):
+        """Preserve the variadic TE extension ABI and bind the dense NPU arguments locally."""
+        return self._grouped_gemm_for_discrete_out(*args, **kwargs)
+
+    def _grouped_gemm_for_discrete_out(
         self,
         A: Any,
         transa: bool,
@@ -1858,7 +1944,7 @@ class NPUBackend(TEFLBackendBase):
         )
         a_rows, a_cols = a_shape
         b_rows, b_cols = b_shape
-        torch_npu = _get_torch_npu()
+        self._check_write_targets(D, read_only=(alpha, beta))
 
         if layout in ("TN", "NN"):
             if getattr(A, "first_dims", None) is not None or a_rows % num_tensors != 0:
@@ -1883,7 +1969,7 @@ class NPUBackend(TEFLBackendBase):
                 raise NotImplementedError(
                     f"NPU {layout} discrete-output GEMM requires output dtype {input_dtype}"
                 )
-            if b_rows == 0:
+            if not b_data.numel() or expected_d_cols == 0:
                 packed_product = torch.zeros(
                     (b_rows, expected_d_cols), dtype=output_dtype, device=a_data.device
                 )
@@ -1894,7 +1980,7 @@ class NPUBackend(TEFLBackendBase):
                 if num_tensors == 1:
                     packed_product = torch.matmul(b_data, weight[0])
                 else:
-                    packed_product = torch_npu.npu_grouped_matmul(
+                    packed_product = _get_torch_npu().npu_grouped_matmul(
                         [b_data],
                         [weight],
                         group_list=b_group_sizes,
@@ -1903,6 +1989,8 @@ class NPUBackend(TEFLBackendBase):
                         group_list_type=1,
                         split_item=3,
                     )[0]
+            if packed_product.shape != (b_rows, expected_d_cols):
+                raise RuntimeError(f"Unexpected discrete-output GEMM shape: {packed_product.shape}")
             products = torch.split(packed_product, d_rows, dim=0)
         else:
             if a_rows != b_rows:
@@ -1913,7 +2001,7 @@ class NPUBackend(TEFLBackendBase):
                     f"NT requires every D tensor to have shape {expected_shape}, "
                     f"got {[tuple(tensor.shape) for tensor in D]}"
                 )
-            if a_rows == 0:
+            if not a_data.numel() or not b_data.numel():
                 packed_product = torch.zeros(
                     (num_tensors, b_cols, a_cols),
                     dtype=torch.float32,
@@ -1927,7 +2015,7 @@ class NPUBackend(TEFLBackendBase):
                     dtype=torch.float32,
                     device=a_data.device,
                 )
-                torch_npu.npu_grouped_matmul_add_(
+                _get_torch_npu().npu_grouped_matmul_add_(
                     packed_product,
                     b_data,
                     a_data,
@@ -1938,11 +2026,7 @@ class NPUBackend(TEFLBackendBase):
         for index, (destination, product) in enumerate(zip(D, products)):
             alpha_i = alpha[0] if alpha.numel() == 1 else alpha[index]
             beta_i = beta[0] if beta.numel() == 1 else beta[index]
-            combined = product.float() * alpha_i
-            destination_term = destination.float() * beta_i
-            destination_term.masked_fill_(beta_i == 0, 0.0)
-            combined = combined + destination_term
-            destination.copy_(combined.to(destination.dtype))
+            self._write_packed_grouped_output(destination, product, None, alpha_i, beta_i)
 
         return D
 
@@ -1994,6 +2078,16 @@ class NPUBackend(TEFLBackendBase):
             rows, cols = map(int, tensor.shape)
             return (cols, rows) if transpose else (rows, cols)
 
+        device = B[0].device
+
+        def check_tensor(tensor, name, dtype=None):
+            if not isinstance(tensor, torch.Tensor) or tensor.layout != torch.strided:
+                raise TypeError(f"{name} must be a dense tensor")
+            if tensor.device != device:
+                raise ValueError(f"{name} must be on {device}")
+            if not tensor.is_floating_point() or (dtype is not None and tensor.dtype != dtype):
+                raise TypeError(f"Invalid {name} dtype: {tensor.dtype}")
+
         def has_tensor(tensors, index: int) -> bool:
             return (
                 tensors is not None
@@ -2005,6 +2099,9 @@ class NPUBackend(TEFLBackendBase):
         # 1. Validate GEMMs and prepare destinations.
         output_shapes: List[Tuple[int, int]] = []
         for index, (a_tensor, b_tensor) in enumerate(zip(A, B)):
+            if isinstance(a_tensor, torch.Tensor) and isinstance(b_tensor, torch.Tensor):
+                check_tensor(a_tensor, f"A[{index}]")
+                check_tensor(b_tensor, f"B[{index}]", a_tensor.dtype)
             a_rows, a_cols = op_shape(a_tensor, transa)
             b_rows, b_cols = op_shape(b_tensor, transb)
             if b_cols != a_rows:
@@ -2013,6 +2110,10 @@ class NPUBackend(TEFLBackendBase):
                     f"op(B)=({b_rows}, {b_cols}), op(A)=({a_rows}, {a_cols})"
                 )
             output_shapes.append((b_rows, a_cols))
+
+        split_sizes = [int(tensor.shape[0]) for tensor in B]
+        if m_splits is not None and len(m_splits) and list(m_splits) != split_sizes:
+            raise ValueError(f"m_splits must equal the original B row counts: {split_sizes}")
 
         out_dtype = _to_torch_dtype(D_type)
         if out_dtype is None:
@@ -2035,6 +2136,8 @@ class NPUBackend(TEFLBackendBase):
                 )
         else:
             if D is None:
+                if accumulate:
+                    raise ValueError("accumulate=True requires initialized output tensors")
                 D = [
                     torch.empty(
                         shape,
@@ -2052,8 +2155,43 @@ class NPUBackend(TEFLBackendBase):
                         f"got {tuple(destination.shape)}"
                     )
 
+        # The per-group path can write D, BGRAD and pre-GELU before reaching
+        # later groups. Validate all three sets of buffers before the first write.
+        for i, destination in enumerate(D):
+            check_tensor(destination, f"D[{i}]", out_dtype)
+        if single_output and pre_gelu_out is not None and len(pre_gelu_out) == 1:
+            if has_tensor(pre_gelu_out, 0):
+                if pre_gelu_out[0].shape != D[0].shape:
+                    raise ValueError("Packed pre_gelu_out must match D")
+                pre_gelu_out = pre_gelu_out[0].split([shape[0] for shape in output_shapes])
+            else:
+                pre_gelu_out = []
+        for name, buffers in (("bias", bias), ("pre_gelu_out", pre_gelu_out)):
+            if buffers is not None and len(buffers) not in (0, num_gemms):
+                raise ValueError(f"Expected {num_gemms} {name} tensors")
         bias_flags = [has_tensor(bias, i) for i in range(num_gemms)]
         gelu_flags = [has_tensor(pre_gelu_out, i) for i in range(num_gemms)]
+        empty_groups = [0 in a.shape or 0 in b.shape for a, b in zip(A, B)]
+        targets = list(D)
+        epilogue_inputs = []
+        for i, shape in enumerate(output_shapes):
+            if bias_flags[i]:
+                check_tensor(bias[i], f"bias[{i}]", _to_torch_dtype(bias_type))
+                width = B[i].shape[1] if grad else shape[1]
+                if bias[i].shape != (width,):
+                    raise ValueError(f"bias[{i}] must have shape ({width},)")
+                if grad:
+                    targets.append(bias[i])
+                else:
+                    epilogue_inputs.append(bias[i])
+            if gelu_flags[i]:
+                check_tensor(pre_gelu_out[i], f"pre_gelu_out[{i}]")
+                if pre_gelu_out[i].shape != shape:
+                    raise ValueError(f"pre_gelu_out[{i}] must have shape {shape}")
+                if not grad or empty_groups[i]:
+                    targets.append(pre_gelu_out[i])
+                else:
+                    epilogue_inputs.append(pre_gelu_out[i])
 
         # 2. Decide whether the official native wrapper can represent this call.
         if not transb:
@@ -2065,7 +2203,6 @@ class NPUBackend(TEFLBackendBase):
 
         dense_tensors = all(isinstance(tensor, torch.Tensor) for tensor in (*A, *B))
         dtype_ok = False
-        device_ok = False
         shape_ok = False
 
         if dense_tensors:
@@ -2080,8 +2217,6 @@ class NPUBackend(TEFLBackendBase):
                 }
                 and out_dtype == input_dtype
             )
-            device_ok = len({tensor.device for tensor in (*A, *B)}) == 1
-
             if native_mode == "m_split":
                 shape_ok = (
                     len({int(tensor.shape[1]) for tensor in B}) == 1
@@ -2102,32 +2237,17 @@ class NPUBackend(TEFLBackendBase):
             and native_mode is not None
             and dense_tensors
             and dtype_ok
-            and device_ok
             and shape_ok
             and epilogue_ok
+            and not all(empty_groups)
         )
+        if not use_native and dense_tensors and num_gemms > 1:
+            self._check_write_targets(targets, read_only=(*A, *B, *epilogue_inputs))
+        else:
+            self._check_write_targets(targets)
 
         # 3. Native M-split/K-split path.
         if use_native:
-            expected_splits = [int(tensor.shape[0]) for tensor in B]
-            split_sizes = (
-                [int(size) for size in m_splits]
-                if m_splits is not None and len(m_splits) > 0
-                else expected_splits
-            )
-            if split_sizes != expected_splits:
-                raise ValueError(
-                    "m_splits must equal the original B row counts: "
-                    f"expected {expected_splits}, got {split_sizes}"
-                )
-
-            # No kernel work is needed for an entirely empty token batch.
-            if sum(split_sizes) == 0:
-                if native_mode == "k_split" and not accumulate:
-                    for destination in D:
-                        destination.zero_()
-                return bias
-
             group_split = torch.tensor(
                 split_sizes,
                 dtype=torch.int64,
@@ -2187,6 +2307,14 @@ class NPUBackend(TEFLBackendBase):
             # packed [G*M, N] representation.
             packed_output = packed_output.reshape(packed_shape)
 
+            # A zero K split has a nonempty output. Some kernels leave it
+            # uninitialized. Do not accumulate that storage into a gradient.
+            if native_mode == "k_split" and any(empty_groups):
+                products = packed_output.view(num_gemms, *output_shapes[0])
+                for index, empty in enumerate(empty_groups):
+                    if empty:
+                        products[index].zero_()
+
             if single_output:
                 outputs = [packed_output]
             else:
@@ -2214,6 +2342,15 @@ class NPUBackend(TEFLBackendBase):
                 output_offset += rows
             else:
                 destination = D[index]
+
+            if empty_groups[index]:
+                if not accumulate and destination.numel():
+                    destination.zero_()
+                if grad and bias_flags[index]:
+                    bias[index].zero_()
+                if gelu_flags[index]:
+                    pre_gelu_out[index].zero_()
+                continue
 
             if workspace:
                 gemm_workspace = workspace[min(index, len(workspace) - 1)]
@@ -2244,11 +2381,8 @@ class NPUBackend(TEFLBackendBase):
             )
 
             if grad and bias_flags[index] and bias_grad is not None:
-                bias_grad = bias_grad.to(bias[index].dtype)
-                if accumulate:
-                    bias[index].add_(bias_grad)
-                else:
-                    bias[index].copy_(bias_grad)
+                # TE allocates fresh BGRAD buffers even when D accumulates.
+                bias[index].copy_(bias_grad)
 
         _ = math_sm_count  # CUDA-only tuning knob.
         return bias
@@ -2267,7 +2401,11 @@ class NPUBackend(TEFLBackendBase):
             raise ValueError(f"num_tensors must be non-negative, got {num_tensors}")
         return 0
 
-    def te_general_grouped_gemm_for_grouped_tensor(
+    def te_general_grouped_gemm_for_grouped_tensor(self, *args, **kwargs):
+        """Preserve the variadic TE extension ABI and bind the dense NPU arguments locally."""
+        return self._grouped_gemm_for_grouped_tensor(*args, **kwargs)
+
+    def _grouped_gemm_for_grouped_tensor(
         self,
         A: Any,
         transa: bool,
@@ -2309,8 +2447,6 @@ class NPUBackend(TEFLBackendBase):
             )
 
         grouped_tensors = {"A": A, "B": B, "D": D}
-        if bias is not None:
-            grouped_tensors["bias"] = bias
 
         num_tensors = getattr(A, "num_tensors", None)
         if not isinstance(num_tensors, int) or num_tensors <= 0:
@@ -2322,6 +2458,8 @@ class NPUBackend(TEFLBackendBase):
 
         allocate_output = D.rowwise_data is None
         identity_epilogue = alpha is None and beta is None
+        if allocate_output and getattr(D, "columnwise_data", None) is not None:
+            raise ValueError("Cannot replace an existing columnwise output")
         if allocate_output and not identity_epilogue:
             raise ValueError("An output without storage requires alpha=beta=None")
 
@@ -2342,6 +2480,8 @@ class NPUBackend(TEFLBackendBase):
                     f"supports quantizer=None only; {name}.quantizer is set"
                 )
 
+            if getattr(grouped_tensor, "last_dims", None) is not None:
+                raise NotImplementedError(f"NPU grouped GEMM requires a uniform last dimension for {name}")
             data = getattr(grouped_tensor, "rowwise_data", None)
             if name == "D" and allocate_output:
                 data = rowwise_data["A"].new_empty(0, dtype=grouped_tensor.fake_dtype)
@@ -2356,7 +2496,7 @@ class NPUBackend(TEFLBackendBase):
             if logical_shape is None or len(logical_shape) != 2:
                 raise ValueError(f"{name}.logical_shape must be two-dimensional")
             logical_shape = (int(logical_shape[0]), int(logical_shape[1]))
-            if logical_shape[0] < 0 or logical_shape[1] <= 0:
+            if min(logical_shape) < 0:
                 raise ValueError(f"Invalid {name}.logical_shape: {logical_shape}")
             if not (name == "D" and allocate_output) and (
                 data.numel() != logical_shape[0] * logical_shape[1]
@@ -2371,7 +2511,7 @@ class NPUBackend(TEFLBackendBase):
             if first_dims is not None:
                 if not isinstance(first_dims, torch.Tensor):
                     raise TypeError(f"{name}.first_dims must be a torch.Tensor or None")
-                if first_dims.dtype != torch.int64 or first_dims.numel() != num_tensors:
+                if first_dims.dtype != torch.int64 or first_dims.shape != (num_tensors,):
                     raise ValueError(
                         f"{name}.first_dims must be an int64 tensor with {num_tensors} elements"
                     )
@@ -2379,12 +2519,17 @@ class NPUBackend(TEFLBackendBase):
                     raise ValueError(
                         f"{name}.first_dims and rowwise_data must be on the same device"
                     )
+                if self._empty_grouped_rows(grouped_tensor):
+                    data = data.view(-1)[:0]
+                    logical_shape = (0, logical_shape[1])
 
             rowwise_data[name] = data
             logical_shapes[name] = logical_shape
 
         data_device = rowwise_data["A"].device
         input_dtype = rowwise_data["A"].dtype
+        if not allocate_output:
+            self._check_write_targets([rowwise_data["D"]])
         supported_dtypes = (torch.float16, torch.bfloat16, torch.float32)
         if input_dtype not in supported_dtypes:
             raise TypeError(
@@ -2400,19 +2545,9 @@ class NPUBackend(TEFLBackendBase):
                 )
 
         if not identity_epilogue:
-            for name, coefficient in (("alpha", alpha), ("beta", beta)):
-                if not isinstance(coefficient, torch.Tensor):
-                    raise TypeError(f"{name} must be a torch.Tensor")
-                if coefficient.device != data_device:
-                    raise ValueError(f"{name} must be on {data_device}, got {coefficient.device}")
-                if coefficient.dtype != torch.float32:
-                    raise TypeError(f"{name} must have dtype torch.float32")
-                if coefficient.numel() not in (1, num_tensors):
-                    raise ValueError(
-                        f"{name} must contain 1 or {num_tensors} values, got {coefficient.numel()}"
-                    )
-            if alpha.numel() != beta.numel():
-                raise ValueError("alpha and beta must contain the same number of values")
+            alpha, beta = self._validate_dense_grouped_coefficients(
+                alpha, beta, data_device, num_tensors
+            )
 
         def require_uniform_first_dim(name: str) -> int:
             grouped_tensor = grouped_tensors[name]
@@ -2430,7 +2565,7 @@ class NPUBackend(TEFLBackendBase):
             grouped_tensor = grouped_tensors[name]
             first_dims = getattr(grouped_tensor, "first_dims", None)
             if first_dims is not None:
-                return first_dims
+                return first_dims.contiguous()
             common_first_dim = require_uniform_first_dim(name)
             return torch.full(
                 (num_tensors,),
@@ -2454,12 +2589,21 @@ class NPUBackend(TEFLBackendBase):
                 )
             split_sizes = group_sizes("B")
             x = rowwise_data["B"].view(b_rows, b_cols)
-            weight = (
-                rowwise_data["A"]
-                .view(num_tensors, weight_rows, a_cols)
-                .transpose(1, 2)
-                .contiguous()
-            )
+            weight = rowwise_data["A"].view(num_tensors, weight_rows, a_cols).transpose(1, 2)
+            from transformer_engine import te_platform
+
+            # On 910C the grouped kernel accepts the last-two-axis transpose
+            # directly. Keep the packed copy for other formats and devices.
+            if not (
+                allocate_output
+                and input_dtype in (torch.float16, torch.bfloat16)
+                and num_tensors > 1
+                and te_platform().get_device_name(data_device.index).startswith(
+                    ("Ascend910_93", "Ascend910C")
+                )
+                and _get_torch_npu().get_npu_format(rowwise_data["A"]) == 2
+            ):
+                weight = weight.contiguous()
         elif layout == "NN":
             weight_rows = require_uniform_first_dim("A")
             if b_cols != weight_rows or d_rows != b_rows or d_cols != a_cols:
@@ -2492,40 +2636,25 @@ class NPUBackend(TEFLBackendBase):
             x = rowwise_data["B"].view(b_rows, b_cols)
             weight = rowwise_data["A"].view(a_rows, a_cols)
 
-        output_group_sizes = group_sizes("D")
-        if bias_scale is not None and bias is None:
-            raise ValueError("bias_scale requires bias")
-        if bias is not None:
-            bias_data = rowwise_data["bias"]
-            if bias_data.device != data_device or bias_data.dtype != input_dtype:
-                raise ValueError("bias must have the same device and dtype as A, B, and D")
-            if logical_shapes["bias"] != (num_tensors, d_cols):
-                raise ValueError(
-                    "Grouped bias must contain one row per group with D's last "
-                    f"dimension; expected {(num_tensors, d_cols)}, "
-                    f"got {logical_shapes['bias']}"
-                )
-            if bias_scale is not None:
-                if not isinstance(bias_scale, torch.Tensor):
-                    raise TypeError("bias_scale must be a torch.Tensor")
-                if bias_scale.device != data_device:
-                    raise ValueError("bias_scale must be on the same NPU device as D")
-                if bias_scale.numel() != d_rows:
-                    raise ValueError(
-                        f"bias_scale must contain {d_rows} values, got {bias_scale.numel()}"
-                    )
+        bias_data = self._validate_grouped_bias(
+            bias, bias_scale, num_tensors, (d_rows, d_cols), data_device, input_dtype
+        )
+        # A scalar or identity epilogue needs no per-row expansion. In
+        # particular, do not launch a fill for every dense NT weight gradient.
+        output_group_sizes = None
+        if bias_data is not None or (alpha is not None and alpha.numel() > 1):
+            output_group_sizes = group_sizes("D")
+        elif getattr(D, "first_dims", None) is None:
+            require_uniform_first_dim("D")
 
-        # A one-group group_list_type=1 call is rejected by some torch_npu
-        # versions. A regular NPU matmul is semantically identical in that case.
-        if num_tensors == 1:
-            if layout == "TN":
-                product = torch.matmul(x, weight[0])
-            elif layout == "NN":
-                product = torch.matmul(x, weight[0])
-            else:
-                product = torch.matmul(x.transpose(0, 1), weight)
-        elif d_rows == 0 or (layout == "NT" and a_rows == 0):
+        if not x.numel() or not weight.numel():
             product = torch.zeros((d_rows, d_cols), dtype=input_dtype, device=data_device)
+        elif num_tensors == 1:
+            # Some torch_npu versions reject a one-group group_list_type=1 call.
+            if layout == "NT":
+                product = torch.matmul(x.transpose(0, 1), weight)
+            else:
+                product = torch.matmul(x, weight[0])
         else:
             torch_npu = _get_torch_npu()
             if layout in ("TN", "NN"):
@@ -2565,38 +2694,14 @@ class NPUBackend(TEFLBackendBase):
         else:
             destination_2d = rowwise_data["D"].view(d_rows, d_cols)
 
-        def expand_group_values(values: torch.Tensor) -> torch.Tensor:
-            if values.numel() == 1:
-                return values.reshape(())
-            return torch.repeat_interleave(
-                values,
-                output_group_sizes,
-                output_size=d_rows,
-            ).view(d_rows, 1)
-
-        # Explicit alpha/beta scaling and accumulation are performed in FP32.
-        if identity_epilogue:
-            if not allocate_output:
-                destination_2d.copy_(product_2d)
-        else:
-            expanded_beta = expand_group_values(beta)
-            old_destination = torch.where(expanded_beta == 0, 0.0, destination_2d.float())
-            combined = product_2d.float() * expand_group_values(alpha)
-            combined = combined + old_destination * expanded_beta
-            destination_2d.copy_(combined.to(destination_2d.dtype))
-
-        if bias is not None:
-            bias_2d = bias_data.view(num_tensors, d_cols).float()
-            expanded_bias = torch.repeat_interleave(
-                bias_2d,
-                output_group_sizes,
-                dim=0,
-                output_size=d_rows,
+        if not allocate_output or bias_data is not None:
+            self._write_packed_grouped_output(
+                destination_2d, product_2d, output_group_sizes, alpha, beta, bias_data, bias_scale
             )
-            if bias_scale is not None:
-                expanded_bias = expanded_bias * bias_scale.view(d_rows, 1).float()
-            destination_2d.copy_((destination_2d.float() + expanded_bias).to(input_dtype))
-
         if allocate_output:
-            D.rowwise_data = destination_2d.reshape(-1)
+            if d_rows == 0 and D.logical_shape[0]:
+                # Preserve the declared capacity of an all-padding output.
+                D.rowwise_data = destination_2d.new_zeros(D.logical_shape[0] * d_cols)
+            else:
+                D.rowwise_data = destination_2d.reshape(-1)
         return D

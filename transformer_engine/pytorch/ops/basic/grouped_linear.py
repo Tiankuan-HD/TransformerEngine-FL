@@ -16,6 +16,7 @@ import transformer_engine_torch as tex
 from transformer_engine import te_device_type
 from ...constants import DType
 from ...cpp_extensions import general_grouped_gemm, general_grouped_gemm_for_grouped_tensor
+from ...cpp_extensions.gemm import _supports_native_grouped_output
 from ...distributed import CudaRNGStatesTracker
 from ...module._common import WeightGradStore
 from ...module.base import (
@@ -50,6 +51,34 @@ from ...triton.grouped_dbias_dscales import (
     compute_grouped_dbias,
     compute_grouped_dbias_dscales,
 )
+
+
+def _dense_grouped_gemm(a, b, counts, layout):
+    """Use the existing grouped-tensor extension for a packed, unpadded linear."""
+    groups = counts.numel()
+    if layout == "NT":
+        shape = (groups, b.size(1), a.size(1))
+    else:
+        shape = (b.size(0), a.size(1) if layout == "TN" else a.size(2))
+
+    def storage(tensor, dims, first_dims):
+        return GroupedTensorStorage(
+            shape=(math.prod(dims[:-1]), dims[-1]),
+            dtype=a.dtype,
+            num_tensors=groups,
+            quantizer=None,
+            data=None if tensor is None else tensor.reshape(-1),
+            first_dims=first_dims,
+        )
+
+    out = storage(None, shape, None if layout == "NT" else counts)
+    general_grouped_gemm_for_grouped_tensor(
+        storage(a, a.shape, counts if layout == "NT" else None),
+        storage(b, b.shape, counts),
+        out,
+        layout=layout,
+    )
+    return out.rowwise_data.view(shape)
 
 
 class GroupedLinear(BasicOperation):
@@ -951,7 +980,7 @@ class GroupedLinear(BasicOperation):
     def _aligned_forward(
         self, ctx: OperationContext, x: torch.Tensor, counts: torch.Tensor
     ) -> torch.Tensor:
-        """Unfused reference for dense experts. Skip padding independently for each group."""
+        """Apply a dense expert weight, skipping padding independently for each group."""
         if (
             FP8GlobalStateManager.is_fp8_enabled()
             or x.dtype not in (torch.bfloat16, torch.float16)
@@ -971,9 +1000,29 @@ class GroupedLinear(BasicOperation):
         if counts.shape != (self.num_groups,) or counts.dtype not in (torch.int32, torch.int64):
             raise ValueError("Expected one integer count per expert")
 
+        sizes = counts.tolist()
+        # A sentinel row or padding requires the per-expert reference below.
+        if (
+            self.split_alignment == 1
+            and sum(sizes) == x.size(0)
+            and min(sizes) >= 0
+            and _supports_native_grouped_output(x.device, self.num_groups)
+        ):
+            x = x.contiguous()
+            splits = counts.to(device=x.device, dtype=torch.int64).contiguous()
+            out = _dense_grouped_gemm(self.weight, x, splits, "TN")
+            if ctx.requires_grad:
+                ctx.native_grouped_output = True
+                ctx.save_for_backward(
+                    self.weight if getattr(ctx, "pipeline_input_requires_grad", True) else None,
+                    x if self.weight.requires_grad else None,
+                    splits,
+                )
+            return out
+
         slices = []
         offset = 0
-        for count in counts.tolist():
+        for count in sizes:
             if count < 0:
                 raise ValueError("Expert counts must be nonnegative")
             slices.append(slice(offset, offset + count))
@@ -993,8 +1042,15 @@ class GroupedLinear(BasicOperation):
     @staticmethod
     def _aligned_backward(
         ctx: OperationContext, grad_output: torch.Tensor
-    ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
+    ) -> tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
         """Return a single dense weight gradient with zeros for empty experts."""
+        if getattr(ctx, "native_grouped_output", False):
+            weight, x, splits = ctx.saved_tensors
+            dy = grad_output.to((weight if weight is not None else x).dtype).contiguous()
+            dx = _dense_grouped_gemm(weight, dy, splits, "NN") if weight is not None else None
+            dw = _dense_grouped_gemm(x, dy, splits, "NT") if x is not None else None
+            return dx, dw
+
         weight, x = ctx.saved_tensors
         grad_output = grad_output.to(weight.dtype)
         grad_input = grad_output.new_zeros((grad_output.size(0), weight.size(-1)))

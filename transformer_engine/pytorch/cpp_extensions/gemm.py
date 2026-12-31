@@ -437,6 +437,26 @@ def _get_fp32_zeros_tensor(num_tensors: int, device: torch.device) -> torch.Tens
     return torch.zeros(num_tensors, dtype=torch.float32, device=device)
 
 
+def _supports_native_grouped_output(device: torch.device, num_groups: int) -> bool:
+    """Check the selected extension's ability to return its own dense output storage."""
+    manager = getattr(tex, "_manager", None)
+    if manager is None:
+        return False
+    name = "te_general_grouped_gemm_for_grouped_tensor"
+    manager.ensure_initialized()
+    if not any(
+        getattr(impl.fn, "_native_output_device", None) == device.type
+        for impl in manager.registry.get_implementations(name)
+    ):
+        return False
+    # Respect per-op policy, including a denied vendor, on every invocation.
+    selected = manager.resolve(name)
+    return (
+        getattr(selected, "_native_output_device", None) == device.type
+        and 0 < num_groups <= getattr(selected, "_native_output_max_groups", 0)
+    )
+
+
 def general_grouped_gemm_for_grouped_tensor(
     A,
     B,
@@ -498,6 +518,28 @@ def general_grouped_gemm_for_grouped_tensor(
     num_tensors = B.num_tensors
     rowwise = B.rowwise_data
     device = rowwise.device if rowwise is not None else B.columnwise_data.device
+
+    # A dense result without preallocated storage is valid only for a backend
+    # that explicitly supports the identity epilogue and native allocation.
+    if (
+        not is_discrete_out
+        and not is_discrete_in
+        and isinstance(out, GroupedTensorStorage)
+        and out.rowwise_data is None
+        and out.columnwise_data is None
+        and out.quantizer is None
+        and alpha is None
+        and beta is None
+        and not accumulate
+        and bias is None
+        and not use_split_accumulator
+    ):
+        if not _supports_native_grouped_output(device, num_tensors):
+            raise RuntimeError("Selected grouped GEMM does not support native output storage")
+        empty = torch.empty(0, device=device, dtype=torch.uint8)
+        return grouped_gemm_impl(
+            A, transa, B, transb, out, None, None, None, None, empty, empty, False, 0
+        )
 
     # Hopper (SM90) uses a single shared alpha/beta scalar;
     # Blackwell+ (SM100) supports per-group alpha/beta arrays.

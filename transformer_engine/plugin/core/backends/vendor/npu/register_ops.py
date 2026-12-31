@@ -43,7 +43,7 @@ def register_builtins(registry) -> None:
 
     from transformer_engine.plugin.core.moe import MoeBackend
 
-    from . import moe_capabilities, moe_overlap, triton_mla_rope, triton_router
+    from . import moe_capabilities, moe_overlap, triton_mla_rope
 
     moe_backend = MoeBackend(
         device_type="npu",
@@ -59,6 +59,11 @@ def register_builtins(registry) -> None:
         wrapped = _bind_is_available(fn, is_moe_available)
         wrapped._moe_backend = moe_backend
         return wrapped
+
+    # Only this implementation can supply D's storage for an identity epilogue.
+    dense_gemm = _bind_is_available(backend.te_general_grouped_gemm_for_grouped_tensor, is_avail)
+    dense_gemm._native_output_device = "npu"
+    dense_gemm._native_output_max_groups = 128
 
     impls = [
         OpImpl(
@@ -140,6 +145,7 @@ def register_builtins(registry) -> None:
             fn=_bind_is_available(backend.multi_tensor_scale_tensor, is_avail),
             vendor="NPU",
             priority=100,
+            allow_fallback=False,
         ),
         # Multi-tensor L2 norm
         OpImpl(
@@ -230,6 +236,7 @@ def register_builtins(registry) -> None:
             fn=_bind_is_available(backend.te_general_grouped_gemm_for_discrete_in, is_avail),
             vendor="NPU",
             priority=100,
+            allow_fallback=False,
         ),
         OpImpl(
             op_name="te_general_grouped_gemm_for_discrete_out",
@@ -238,6 +245,7 @@ def register_builtins(registry) -> None:
             fn=_bind_is_available(backend.te_general_grouped_gemm_for_discrete_out, is_avail),
             vendor="NPU",
             priority=100,
+            allow_fallback=False,
         ),
         # Generic GEMM
         OpImpl(
@@ -265,78 +273,17 @@ def register_builtins(registry) -> None:
             fn=_bind_is_available(backend.te_general_grouped_gemm, is_avail),
             vendor="NPU",
             priority=100,
-        ),
-        # MoE Top-K routing
-        OpImpl(
-            op_name="fused_topk_with_score_function_fwd",
-            impl_id="vendor.npu",
-            kind=BackendImplKind.VENDOR,
-            fn=_bind_is_available(
-                triton_router.fused_topk_with_score_function_fwd, is_avail
-            ),
-            vendor="NPU",
-            priority=100,
-        ),
-        OpImpl(
-            op_name="fused_topk_with_score_function_bwd",
-            impl_id="vendor.npu",
-            kind=BackendImplKind.VENDOR,
-            fn=_bind_is_available(
-                triton_router.fused_topk_with_score_function_bwd, is_avail
-            ),
-            vendor="NPU",
-            priority=100,
-        ),
-        # MoE auxiliary scoring
-        OpImpl(
-            op_name="fused_score_for_moe_aux_loss_fwd",
-            impl_id="vendor.npu",
-            kind=BackendImplKind.VENDOR,
-            fn=_bind_is_available(
-                triton_router.fused_score_for_moe_aux_loss_fwd, is_avail
-            ),
-            vendor="NPU",
-            priority=100,
-        ),
-        OpImpl(
-            op_name="fused_score_for_moe_aux_loss_bwd",
-            impl_id="vendor.npu",
-            kind=BackendImplKind.VENDOR,
-            fn=_bind_is_available(
-                triton_router.fused_score_for_moe_aux_loss_bwd, is_avail
-            ),
-            vendor="NPU",
-            priority=100,
-        ),
-        # MoE auxiliary loss
-        OpImpl(
-            op_name="fused_moe_aux_loss_fwd",
-            impl_id="vendor.npu",
-            kind=BackendImplKind.VENDOR,
-            fn=_bind_is_available(
-                triton_router.fused_moe_aux_loss_fwd, is_avail
-            ),
-            vendor="NPU",
-            priority=100,
-        ),
-        OpImpl(
-            op_name="fused_moe_aux_loss_bwd",
-            impl_id="vendor.npu",
-            kind=BackendImplKind.VENDOR,
-            fn=_bind_is_available(
-                triton_router.fused_moe_aux_loss_bwd, is_avail
-            ),
-            vendor="NPU",
-            priority=100,
+            allow_fallback=False,
         ),
         # Dense GroupedTensor GEMM adaptation
         OpImpl(
             op_name="te_general_grouped_gemm_for_grouped_tensor",
             impl_id="vendor.npu",
             kind=BackendImplKind.VENDOR,
-            fn=_bind_is_available(backend.te_general_grouped_gemm_for_grouped_tensor, is_avail),
+            fn=dense_gemm,
             vendor="NPU",
             priority=100,
+            allow_fallback=False,
         ),
         # NPU grouped matmul does not require CUDA pointer-setup workspace.
         OpImpl(
@@ -397,9 +344,39 @@ def register_builtins(registry) -> None:
         ),
     ]
 
+    impls.extend(_router_impls(is_avail))
     impls.extend(_triton_permutation_impls(is_avail))
 
     registry.register_many(impls)
+
+
+def _router_impls(is_available_fn) -> list:
+    """Expose the six extension entry points only with Ascend Triton installed."""
+    try:
+        from . import triton_router
+    except (ImportError, OSError):
+        # Missing Triton or Ascend runtime libraries must not disable other NPU ops.
+        return []
+
+    return [
+        OpImpl(
+            op_name=name,
+            impl_id="vendor.npu",
+            kind=BackendImplKind.VENDOR,
+            fn=_bind_is_available(getattr(triton_router, name), is_available_fn),
+            vendor="NPU",
+            priority=100,
+            allow_fallback=False,
+        )
+        for name in (
+            "fused_topk_with_score_function_fwd",
+            "fused_topk_with_score_function_bwd",
+            "fused_score_for_moe_aux_loss_fwd",
+            "fused_score_for_moe_aux_loss_bwd",
+            "fused_moe_aux_loss_fwd",
+            "fused_moe_aux_loss_bwd",
+        )
+    ]
 
 
 # Triton APIs claimed by NPU, named after the TE function each replaces.

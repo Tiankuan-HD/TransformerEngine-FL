@@ -8,23 +8,34 @@ from contextlib import contextmanager
 import torch
 import triton
 import triton.language as tl
+from triton.backends.ascend.driver import NPUDriver
+
+from .patches import _TRITON_DRIVER_LOCK
 
 
 @contextmanager
 def _npu_device(device):
-    from triton.backends.ascend.driver import NPUDriver
+    from transformer_engine import te_platform
 
-    with torch.npu.device(device):
+    with te_platform().device(device), _TRITON_DRIVER_LOCK:
         driver = triton.runtime.driver
         try:
             active_driver = driver.active
         except RuntimeError as exc:
-            # Megatron's torch_npu compatibility shims can also make the
-            # CUDA driver report itself active. The tensors here are on NPU.
-            if "active drivers" not in str(exc) or not NPUDriver.is_active():
+            if (
+                "active drivers" not in str(exc)
+                or str(exc).startswith("0 active drivers")
+                or not NPUDriver.is_active()
+            ):
                 raise
-            active_driver = NPUDriver()
-            driver.set_active(active_driver)
+            # Discovery was ambiguous, so there was no explicit active driver.
+            # In FlagTree 3.5 reset_active() resolves the same ambiguous default.
+            driver.set_active(NPUDriver())
+            try:
+                yield
+            finally:
+                driver.set_active(None)
+            return
         if not isinstance(active_driver, NPUDriver):
             raise RuntimeError("The TE-FL NPU router requires Triton's Ascend driver")
         yield
@@ -199,6 +210,14 @@ def _score_forward(logits, topk, score_function, routing_map_format, bias, scale
 
 def _score_backward(logits, routing_map, grad, output, topk, score_function, scale, aux):
     tokens, experts, rows, columns = _router_config(logits, topk, score_function)
+    if not aux and (
+        not isinstance(routing_map, torch.Tensor)
+        or routing_map.shape != logits.shape
+        or routing_map.device != logits.device
+        or routing_map.dtype != torch.bool
+        or not routing_map.is_contiguous()
+    ):
+        raise ValueError("Expected a contiguous bool routing map matching the logits shape and device")
     if grad.shape != logits.shape or output.shape != logits.shape:
         raise ValueError("Router gradient shape must match logits")
     if any(t.device != logits.device or t.dtype != logits.dtype for t in (grad, output)):
@@ -221,7 +240,7 @@ def fused_topk_with_score_function_fwd(
         raise NotImplementedError("Grouped Top-K is not supported by the Ascend fused router")
     return _score_forward(
         logits, topk, score_function, routing_map_format,
-        expert_bias, scaling_factor or 1.0, False,
+        expert_bias, 1.0 if scaling_factor is None else scaling_factor, False,
     )
 
 
@@ -233,7 +252,7 @@ def fused_topk_with_score_function_bwd(
         raise NotImplementedError("Ascend fused MoE router requires BYTEMAP")
     _score_backward(
         intermediate_output, routing_map, grad_probs, grad_logits,
-        topk, score_function, scaling_factor or 1.0, False,
+        topk, score_function, 1.0 if scaling_factor is None else scaling_factor, False,
     )
 
 
@@ -282,6 +301,14 @@ def fused_moe_aux_loss_fwd(
 
 
 def fused_moe_aux_loss_bwd(Const_buf, tokens_per_expert, num_rows, num_cols, grad_aux_loss):
+    if num_rows < 0 or num_cols <= 0:
+        raise ValueError("Invalid auxiliary loss gradient shape")
+    if (
+        grad_aux_loss.device.type != "npu"
+        or Const_buf.device != grad_aux_loss.device
+        or any(t.numel() != 1 or t.dtype != torch.float32 for t in (Const_buf, grad_aux_loss))
+    ):
+        raise ValueError("Expected FP32 auxiliary loss scalars on the same NPU device")
     _check_counts(tokens_per_expert, num_cols, grad_aux_loss.device)
     grad = torch.empty((num_rows, num_cols), dtype=grad_aux_loss.dtype, device=grad_aux_loss.device)
     if num_rows:
