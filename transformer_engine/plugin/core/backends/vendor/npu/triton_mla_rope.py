@@ -24,6 +24,18 @@ def _row_block(dim, width, stride_d):
     return max(1, block)
 
 
+def _supports_full_heads(platform, device, language):
+    """The dense tail update requires the CANN Triton slicing extensions."""
+    get_name = getattr(platform, "get_device_name", None)
+    return (
+        callable(get_name)
+        and get_name(device) == "Ascend910_9382"
+        and all(
+            callable(getattr(language, op, None)) for op in ("extract_slice", "insert_slice", "gather")
+        )
+    )
+
+
 def _rotate(x, cos, sin, backward):
     import triton
 
@@ -48,6 +60,29 @@ def _rotate(x, cos, sin, backward):
             and not platform.is_current_stream_capturing()
         ):
             tile = _heads_per_tile(heads, dim, width)
+        if (
+            tile == heads == width == 64
+            and dim in (128, 512)
+            and rows // heads >= 4096
+            and _supports_full_heads(platform, x.device.index, triton.language)
+        ):
+            from .triton_mla_rope_kernels import _mla_rope_full_heads_kernel
+
+            # Bound the local tile to 16K BF16 elements. Reuse each program across tokens.
+            tokens = rows // heads
+            grid = (min(tokens, 192),)  # Four waves on 48 vector cores.
+            _mla_rope_full_heads_kernel[grid](
+                x,
+                cos,
+                sin,
+                out,
+                tokens,
+                seq,
+                DIM=dim,
+                BLOCK=32 if dim == 512 else 64,
+                BACKWARD=backward,
+            )
+            return out
         share = tile > 1
         block = tile if share else _row_block(dim, width, x.stride(-1))
         grid = (min(triton.cdiv(rows, block), 65535),)

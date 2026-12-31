@@ -76,3 +76,40 @@ def _mla_rope_kernel(
             right = odd * co + even * so
         rotated = tl.reshape(tl.join(left, right), (BLOCK, WIDTH))
         tl.store(Out + dst[:, None] + PREFIX + d[None, :], rotated, valid)
+
+
+@triton.jit
+def _mla_rope_full_heads_kernel(
+    X, Cos, Sin, Out, tokens, seq, DIM: tl.constexpr, BLOCK: tl.constexpr, BACKWARD: tl.constexpr
+):
+    # Each token has 64 heads sharing a single row of 64 frequencies.
+    HEADS: tl.constexpr = 64
+    WIDTH: tl.constexpr = 64
+    PREFIX: tl.constexpr = DIM - WIDTH
+    d = tl.arange(0, WIDTH)
+    neighbor = tl.arange(0, BLOCK * WIDTH) ^ 1
+    for token in range(tl.program_id(0), tokens, tl.num_programs(0)):
+        freq = (token % seq).to(tl.int64) * WIDTH + d
+        c = tl.load(Cos + freq).to(tl.float32)
+        s = tl.load(Sin + freq).to(tl.float32)
+        # The transpose uses the other lane's sine, even for asymmetric tables.
+        if BACKWARD:
+            s = tl.gather(s, d ^ 1, axis=0)
+            subtract = d % 2 == 1
+        else:
+            subtract = d % 2 == 0
+
+        # Transfer complete heads once. Only replace the trailing pairs in the local tile.
+        for part in tl.static_range(HEADS // BLOCK):
+            base = (token.to(tl.int64) * HEADS + part * BLOCK) * DIM
+            idx = base + tl.arange(0, BLOCK * DIM)
+            tile = tl.reshape(tl.load(X + idx), (BLOCK, DIM))
+            tail = tl.extract_slice(tile, (0, PREFIX), (BLOCK, WIDTH), (1, 1)).to(tl.float32)
+            pair = tl.gather(tl.reshape(tail, (BLOCK * WIDTH,)), neighbor, axis=0)
+            a = tail * c[None, :]
+            b = tl.reshape(pair, (BLOCK, WIDTH)) * s[None, :]
+            rotated = tl.where(subtract[None, :], a - b, a + b)
+            result = tl.insert_slice(
+                tile, rotated.to(tl.bfloat16), (0, PREFIX), (BLOCK, WIDTH), (1, 1)
+            )
+            tl.store(Out + idx, tl.reshape(result, (BLOCK * DIM,)))
