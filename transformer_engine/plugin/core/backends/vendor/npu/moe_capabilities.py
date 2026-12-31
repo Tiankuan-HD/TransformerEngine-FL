@@ -127,7 +127,7 @@ def runtime_versions(device, backend):
     import transformer_engine
 
     versions = {
-        "soc": torch.npu.get_device_name(device),
+        "soc": transformer_engine.te_platform().get_device_name(device),
         "torch": str(torch.__version__),
         "torch_npu": str(torch_npu.__version__),
         "te": str(transformer_engine.__version__),

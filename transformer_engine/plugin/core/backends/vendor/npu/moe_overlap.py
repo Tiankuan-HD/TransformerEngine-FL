@@ -79,12 +79,16 @@ def _upload_route(device, *arrays):
     """Transfer all compact routing tables together with 512-byte aligned views."""
     alignment = 512  # NPU group-list and index buffer alignment, in bytes.
     spans = [(a.nbytes + alignment - 1) // alignment * alignment for a in arrays]
-    host = np.zeros(sum(spans), dtype=np.uint8)
+    # Do not put a pageable-memory synchronization between the route count
+    # exchange and the payload. Allocate per dispatch so pipelined copies do
+    # not overwrite one another. The allocator tracks the non-blocking copy.
+    staging = torch.zeros(sum(spans), dtype=torch.uint8, device="cpu", pin_memory=True)
+    host = staging.numpy()
     offset = 0
     for array, span in zip(arrays, spans):
         host[offset : offset + array.nbytes] = array.view(np.uint8)
         offset += span
-    data = torch.from_numpy(host).to(device, non_blocking=True)
+    data = staging.to(device, non_blocking=True)
     return tuple(
         part[: a.nbytes].view(torch.from_numpy(a).dtype)
         for part, a in zip(data.split(spans), arrays)
@@ -98,10 +102,13 @@ class _Route:
         self.num_tokens, self.top_k = topk_idx.shape
         device = topk_idx.device
         peers = counts.shape[0]
-        counts = counts.view(peers, peers, -1)
-        send, recv = counts[rank], counts[:, rank].contiguous()
-        self.send, self.recv = send.flatten().tolist(), recv.flatten().tolist()
-        self.send_splits, self.recv_splits = send.sum(1).tolist(), recv.sum(1).tolist()
+        # The agreed count table is already on the host. Use one NumPy view
+        # for both MC2 splits and the two compact permutation tables.
+        blocks = counts.numpy().reshape(peers, peers, -1)
+        send, recv = blocks[rank], np.ascontiguousarray(blocks[:, rank])
+        self.send, self.recv = send.ravel().tolist(), recv.ravel().tolist()
+        self.send_splits = send.sum(1, dtype=np.int64).tolist()
+        self.recv_splits = recv.sum(1, dtype=np.int64).tolist()
 
         if source is None:
             source = _source_maps(topk_idx, slot_order)
@@ -112,27 +119,27 @@ class _Route:
         # without changing the order of rows within any block.
         # Each block has the same length in both orders. Subtracting
         # its end positions gives the signed shift for every row in it.
-        blocks = recv.numpy()
-        lengths = blocks.T.reshape(-1)
-        ends = blocks.cumsum(dtype=np.int32).reshape(blocks.shape).T.reshape(-1)
+        lengths = recv.T.reshape(-1)
+        ends = recv.cumsum(dtype=np.int32).reshape(recv.shape).T.reshape(-1)
         shift = ends - lengths.cumsum(dtype=np.int32)
         indices = np.arange(sum(self.recv_splits), dtype=np.int32)
         order = indices + np.repeat(shift, lengths)
-        reverse = shift.reshape(blocks.T.shape).T.reshape(-1)
-        inverse = indices - np.repeat(reverse, blocks.reshape(-1))
-        sizes = recv.sum(0)
-        self.empty_experts = (sizes == 0).nonzero(as_tuple=True)[0].tolist()
-        offsets = _starts(sizes) if alignment == 1 else None
-        if device.type == "npu" and offsets is not None:
+        reverse = shift.reshape(recv.T.shape).T.reshape(-1)
+        inverse = indices - np.repeat(reverse, recv.ravel())
+        sizes = recv.sum(0, dtype=np.int64)
+        self.empty_experts = np.flatnonzero(sizes == 0).tolist()
+        if device.type == "npu" and alignment == 1:
+            offsets = sizes.cumsum() - sizes
             self.sizes, self.offsets, self.recv_order, self.recv_inverse = _upload_route(
-                device, sizes.numpy(), offsets.numpy(), order, inverse
+                device, sizes, offsets, order, inverse
             )
         else:
+            sizes = torch.from_numpy(sizes)
             self.recv_order = torch.from_numpy(order).to(device, non_blocking=True)
             self.recv_inverse = torch.from_numpy(inverse).to(device, non_blocking=True)
             self.sizes = sizes.to(device, non_blocking=True)
-            if offsets is not None:
-                self.offsets = offsets.to(device, non_blocking=True)
+            if alignment == 1:
+                self.offsets = _starts(sizes).to(device, non_blocking=True)
         if alignment == 1:
             self.rows = sum(self.recv_splits)
             self.aligned = self.sizes
@@ -226,12 +233,13 @@ def _count_routes(topk_idx, experts, valid, device):
         ids = topk_idx.float()
         sorted_ids, slot_order = ids.sort(dim=1, descending=True)
         unique = (sorted_ids[:, 1:] != sorted_ids[:, :-1]).all()
-        record[-3] = topk_idx.numel()
-        record[-1] = ((ids >= 0) & (ids < experts)).all() & unique
+        # Fill device scalars directly, avoiding implicit host scalar copies.
+        record[-3].fill_(topk_idx.numel())
+        record[-1].copy_(((ids >= 0) & (ids < experts)).all() & unique)
         # Unit-width bins avoid a contended scatter. All accepted IDs and
         # counts are exact in FP32 up to this bound, even for skewed routes.
         if device.type == "npu" and ids.numel() <= 1 << 24:
-            record[:-3] = torch.histc(ids, bins=experts, min=-0.5, max=experts - 0.5)
+            record[:-3].copy_(torch.histc(ids, bins=experts, min=-0.5, max=experts - 0.5))
         else:
             safe = topk_idx.flatten().clamp(0, experts - 1).long()
             record[:-3].scatter_add_(0, safe, torch.ones_like(safe, dtype=torch.int32))
@@ -292,7 +300,7 @@ def ep_prepare(
         and (expert_offsets is None or _matches(expert_offsets, (local,), torch.int64, device))
     )
     record, slot_order = _count_routes(topk_idx, peers * local, valid, device)
-    record[-2] = int(comm_ok)
+    record[-2].fill_(int(comm_ok))
     records, source = _gather_routes(group, record, topk_idx, slot_order)
     counts = records[:, :-3].long()
     if not records[:, -1].all() or not torch.equal(counts.sum(1), records[:, -3].long()):
@@ -338,7 +346,9 @@ def _prepared(handle_mem, top_k, alignment, index_dtype, offsets, chunk_hidden):
 
 @lru_cache(maxsize=16)
 def _activation_stream(device):
-    return torch.npu.Stream(device=device)
+    from transformer_engine import te_platform
+
+    return te_platform().Stream(device=device)
 
 
 def _activation(x, scales, limit, grad=None, *, grad_out=None):
@@ -626,11 +636,14 @@ def ep_combine_gemm_bwd(
         and wgrad_input is not None
         and grad_expert_out is None
     ):
-        main = torch.npu.current_stream(device)
+        from transformer_engine import te_platform
+
+        platform = te_platform()
+        main = platform.current_stream(device)
         side = _activation_stream(device)
         side.wait_stream(main)
         try:
-            with torch.npu.stream(side):
+            with platform.stream(side):
                 for tensor in (
                     grad_act,
                     gemm_out,
@@ -731,10 +744,13 @@ def ep_dispatch_gemm_bwd(
         and wgrad_input is not None
         and weight_grad is None
     ):
-        main = torch.npu.current_stream(device)
+        from transformer_engine import te_platform
+
+        platform = te_platform()
+        main = platform.current_stream(device)
         side = _activation_stream(device)
         side.wait_stream(main)
-        with torch.npu.stream(side):
+        with platform.stream(side):
             for tensor in (grad_z, wgrad_input, route.sizes):
                 tensor.record_stream(side)
             dw = _weight_grad(route, grad_z, wgrad_input, weight_grad, accumulate_weight_grad)
