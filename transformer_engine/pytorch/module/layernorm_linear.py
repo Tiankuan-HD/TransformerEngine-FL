@@ -59,6 +59,7 @@ from ..constants import FP8BwdTensorIdx, FP8FwdTensorIdx, GemmParallelModes, dis
 from ..jit import no_torch_dynamo
 from ..graph import is_graph_capturing
 from ._common import apply_normalization, noop_cat, WeightGradStore
+from .linear import _sequence_parallel_linear
 from ..quantized_tensor import (
     QuantizedTensor,
     QuantizedTensorStorage,
@@ -1656,6 +1657,10 @@ class LayerNormLinear(TransformerEngineBaseModule):
 
         if is_in_onnx_export_mode():
             return self.onnx_forward(inp, fp8_output, is_grad_enabled)
+
+        output = _sequence_parallel_linear(self, inp, fp8_output, fp8_grad)
+        if output is not None:
+            return output
 
         debug = self.is_debug_iter()
 

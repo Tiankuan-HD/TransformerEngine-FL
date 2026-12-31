@@ -203,6 +203,31 @@ def is_moe_available():
 _FLASH_REPLAY = ContextVar("npu_attention_replay", default=None)
 
 
+def _replay_recording(scope, group=None):
+    """Consume only the existing shared BF16 checkpoint queues on this backend."""
+    if scope is None:
+        return None
+    from transformer_engine.pytorch.quantization import FP8GlobalStateManager
+
+    ctx, state = scope
+    if (
+        state is None
+        or state is not ctx.recompute_ctx
+        or ctx.distribute_saved_activations
+        or ctx.tp_group is None
+        or (group is not None and ctx.tp_group is not group)
+        or FP8GlobalStateManager.is_fp8_enabled()
+        or FP8GlobalStateManager.is_fp8_calibration()
+        or not all(
+            callable(getattr(type(state), name, None))
+            for name in ("apply", "save_row", "take_row", "record_row_result")
+        )
+        or getattr(state, "replaying", None) is not torch.is_grad_enabled()
+    ):
+        return None
+    return state
+
+
 def _attention_tensor_meta(x):
     return (x.device, x.dtype, tuple(x.shape), x.stride())
 
@@ -263,19 +288,41 @@ class _ReplayableNPUFlashAttention(NPUFlashAttention):
         finally:
             _FLASH_REPLAY.reset(token)
 
-    def _forward_impl(self, *args, **kwargs):
-        # FlashAttentionBase.forward passes layout and precision options by name.
+    def forward(self, *args, **kwargs):
+        from transformer_engine.pytorch.distributed import _checkpoint_context
+
+        if (
+            not self.training
+            or self.attention_dropout
+            or self._layout_to_format(kwargs.get("qkv_layout")) != "thd"
+            or kwargs.get("inference_params") is not None
+            or kwargs.get("fp8", False)
+            or kwargs.get("fp8_output", False)
+        ):
+            return super().forward(*args, **kwargs)
+
         replay = _FLASH_REPLAY.get()
-        reuse = (
-            replay is not None
-            and self.training
-            and not self.attention_dropout
-            and self._layout_to_format(kwargs.get("qkv_layout")) == "thd"
-            and kwargs.get("inference_params") is None
-            and not kwargs.get("fp8", False)
-            and not kwargs.get("fp8_output", False)
-        )
-        with _FlashReplayMode(replay) if reuse else nullcontext():
+        state = _replay_recording(_checkpoint_context.get())
+        if replay is None and state is None:
+            return super().forward(*args, **kwargs)
+        # Honor the current policy, including changes since construction. Once
+        # the selected backend consumes a checkpoint slot, retrying this call
+        # through call_with_custom_impl would consume a second slot.
+        if self._manager is not None:
+            selected = self._manager.resolve("get_flash_attention_class")
+            if selected() is not type(self):
+                return super().forward(*args, **kwargs)
+        if replay is None:
+
+            def replay(kind, key, compute):
+                # The recording only ever receives data, not a kernel handle.
+                if state.replaying:
+                    cached = state.apply(kind, key, lambda: None)
+                    return compute() if cached is None else cached
+                output = compute()
+                return state.apply(kind, key, lambda: output)
+
+        with _FlashReplayMode(replay):
             return super()._forward_impl(*args, **kwargs)
 
 
@@ -293,12 +340,14 @@ class _SequenceParallelWork:
         self.name = name
 
     def wait(self):
+        from transformer_engine import te_platform
+
         # Honor the backend's own completion contract, including backends that
         # internally schedule communication on a third stream.
         result = self.work.wait()
         if result is False:
             raise RuntimeError(f"{self.name} Work.wait returned False")
-        current = torch.npu.current_stream(self.device)
+        current = te_platform().current_stream(self.device)
         current.wait_event(self.done)
         if self.refs is not None:
             self.refs[1].record_stream(current)
@@ -307,33 +356,37 @@ class _SequenceParallelWork:
 
 
 def _launch_sp_collective(inp, group, name, gather):
+    from transformer_engine import te_platform
+
     # Allocate on the consuming stream and make any contiguous copy before the
     # dependency edge. Forward calls and existing tensor layouts remain intact.
     src = inp.contiguous()
     shape = list(src.shape)
+    size = dist.get_world_size(group)
     if gather:
-        shape[0] *= 4
+        shape[0] *= size
     else:
-        if shape[0] % 4:
-            raise ValueError("TP4 reduce-scatter needs four equal leading shards")
-        shape[0] //= 4
+        if shape[0] % size:
+            raise ValueError("Reduce-scatter needs equal leading shards")
+        shape[0] //= size
     out = torch.empty(shape, dtype=src.dtype, device=src.device)
-    main = torch.npu.current_stream(src.device)
+    platform = te_platform()
+    main = platform.current_stream(src.device)
     side = _SP_COMM_STREAMS.get(src.device)
     if side is None:
-        side = torch.npu.Stream(device=src.device)
+        side = platform.Stream(device=src.device)
         _SP_COMM_STREAMS[src.device] = side
     if main == side:
         raise RuntimeError("The communication stream aliases the caller stream")
     side.wait_stream(main)
-    with torch.npu.stream(side):
+    with platform.stream(side):
         src.record_stream(side)
         out.record_stream(side)
         op = dist.all_gather_into_tensor if gather else dist.reduce_scatter_tensor
         work = op(out, src, group=group, async_op=True)
         if work is None:
             raise RuntimeError(f"{name} did not return a Work")
-        done = torch.npu.Event()
+        done = platform.Event()
         done.record(side)
     return out, _SequenceParallelWork(work, done, src, out, name)
 
@@ -344,50 +397,91 @@ def _sp_gemm(left, right, left_usage, right_usage):
     )
 
 
+# Only remember which group/device has run a collective. A communicator name
+# or a peer's eligibility can change between two calls on the same group.
 _SP_MC2_COMMS = WeakKeyDictionary()
 
 
-def _sp_mc2_comm(group, device):
-    """Agree once per FlagCX TP group, including ranks without MC² support."""
-    if group in _SP_MC2_COMMS:
-        return _SP_MC2_COMMS[group]
+def _sp_mc2_capable(group, device):
+    from transformer_engine import te_platform
 
-    local_size = int(os.getenv("LOCAL_WORLD_SIZE", "0"))
-    capable = (
-        local_size >= 4
-        and len({rank // local_size for rank in dist.get_process_group_ranks(group)}) == 1
-        and device.index == int(os.getenv("LOCAL_RANK", "-1"))
-        and "910" in torch.npu.get_device_name(device.index)
-        and callable(getattr(_get_torch_npu(), "npu_all_gather_base_mm", None))
-        and not any(os.getenv(key) for key in ("HCCL_BUFFSIZE", "HCCL_ALGO", "HCCL_DETERMINISTIC"))
+    try:
+        local_size = int(os.getenv("LOCAL_WORLD_SIZE", "0"))
+        return (
+            local_size >= 4
+            and len({rank // local_size for rank in dist.get_process_group_ranks(group)}) == 1
+            and device.index == int(os.getenv("LOCAL_RANK", "-1"))
+            and "910" in te_platform().get_device_name(device.index)
+            and callable(getattr(_get_torch_npu(), "npu_all_gather_base_mm", None))
+            and not any(os.getenv(key) for key in ("HCCL_BUFFSIZE", "HCCL_ALGO", "HCCL_DETERMINISTIC"))
+        )
+    except (AttributeError, ImportError, OSError, RuntimeError, TypeError, ValueError):
+        return False
+
+
+def _sp_mc2_comm(group, device, enabled=True):
+    """Query a live name only after a collective has initialized this group."""
+    if not enabled:
+        return None
+    try:
+        return _communicator(group, device)
+    except (AttributeError, ImportError, OSError, RuntimeError, TypeError, ValueError):
+        return None
+
+
+def _prepare_sp_mc2(module, x, device, valid):
+    """Agree on column forward (native, SP or MC²) and backward before any payload."""
+    group = module.tp_group
+    size = dist.get_world_size(group)
+    trainable = getattr(getattr(module, "weight", None), "requires_grad", False)
+    norm_weight = getattr(module, "layer_norm_weight", None)
+    dgrad = torch.is_grad_enabled() and (
+        getattr(x, "requires_grad", False) or getattr(norm_weight, "requires_grad", False)
     )
-    # Initialize the communicator before looking up its name. Every rank takes
-    # the same path even if its local runtime lacks the fused operator.
-    ready = torch.tensor([int(capable)], dtype=torch.int32, device=device)
-    dist.all_reduce(ready, group=group)
-    name = None
-    if ready.item() == 4:
-        try:
-            name = _communicator(group, device)
-        except (AttributeError, RuntimeError, TypeError, ValueError):
+    wgrad = torch.is_grad_enabled() and trainable
+    enabled = valid and (trainable or dgrad)
+    cold = _SP_MC2_COMMS.get(group) != device
+    # Short packs and other widths still need the same backward agreement.
+    # Only the fused forward is restricted to these projection dimensions.
+    capable = (
+        enabled
+        and trainable
+        and module.in_features == 5120
+        and module.out_features in (3584, 4120, 8704)
+        and 512 <= x.shape[0] <= 16384
+        and _sp_mc2_capable(group, device)
+    )
+    name = _sp_mc2_comm(group, device, capable and not cold)
+    ready = capable and (cold or bool(name))
+    flags = torch.tensor([enabled, ready, cold, dgrad, wgrad], dtype=torch.int32, device=device)
+    dist.all_reduce(flags, group=group)
+    enabled, ready, cold, dgrads, wgrads = flags.cpu().tolist()
+    _SP_MC2_COMMS[group] = device
+
+    # Native column backward gathers X only for dW and scatters only for dX.
+    # Mixed requirements need the paired SP backward on every rank. If a peer
+    # rejected SP or might not enter backward, fail together before forward AG.
+    if dgrads not in (0, size) or wgrads not in (0, size):
+        if enabled != size or (dgrads != size and wgrads != size):
+            raise RuntimeError("Incompatible TP gradients for sequence-parallel column projection")
+        return _SPProjection(None, None, None, None)
+    if enabled != size or (dgrads and not wgrads):
+        return None
+    if ready != size:
+        return _SPProjection(None, None, None, None)
+    if cold:
+        # Even a single lost local marker sends the whole group through the
+        # same confirmation. The preceding vote has initialized FlagCX.
+        name = _sp_mc2_comm(group, device)
+        confirmed = torch.tensor([int(bool(name))], dtype=torch.int32, device=device)
+        dist.all_reduce(confirmed, group=group)
+        if confirmed.item() != size:
             name = None
-        ready.fill_(int(isinstance(name, str) and bool(name)))
-        dist.all_reduce(ready, group=group)
-        if ready.item() != 4:
-            name = None
-    _SP_MC2_COMMS[group] = name
-    return name
+    return _SPProjection(None, None, None, name)
 
 
-def _sp_gather_mm(x, weight, group):
-    # These projection dimensions are shared across all four TP ranks. The
-    # backend has already checked BF16, bias, sequence layout and TP size.
+def _sp_gather_mm(x, weight, name):
     rows, width = x.shape[0], weight.shape[0]
-    if x.shape[-1] != 5120 or width not in (3584, 4120, 8704) or not 512 <= rows <= 16384:
-        return None
-    name = _sp_mc2_comm(group, x.device)
-    if name is None:
-        return None
 
     # Never retry with a second collective after the fused operation launches.
     out, _ = _get_torch_npu().npu_all_gather_base_mm(
@@ -403,7 +497,7 @@ class _SequenceParallelLinear(torch.autograd.Function):
     """Rebuild the backward state from live inputs even when the row output is cached."""
 
     @staticmethod
-    def forward(ctx, x, weight, group, row, cached):
+    def forward(ctx, x, weight, group, row, cached, comm):
         from transformer_engine.pytorch.distributed import (
             gather_along_first_dim,
             reduce_scatter_along_first_dim,
@@ -415,9 +509,8 @@ class _SequenceParallelLinear(torch.autograd.Function):
         if cached is not None:
             return cached.detach()
         if not row:
-            fused = _sp_gather_mm(x, weight, group)
-            if fused is not None:
-                return fused
+            if comm is not None:
+                return _sp_gather_mm(x, weight, comm)
             x, _ = gather_along_first_dim(x, group)
         out = _sp_gemm(x, weight, "LN", "RT").view(*x.shape[:-1], weight.shape[0])
         if row:
@@ -443,7 +536,7 @@ class _SequenceParallelLinear(torch.autograd.Function):
             scatter.wait()
         if dx is not None:
             dx = dx.view_as(x)
-        return dx, dw, None, None, None
+        return dx, dw, None, None, None, None
 
 
 def _supports_sp_linear(module, x, weight):
@@ -457,12 +550,13 @@ def _supports_sp_linear(module, x, weight):
         and x.device == weight.device
         and x.dtype == weight.dtype == torch.bfloat16
         and x.ndim in (2, 3)
+        and weight.ndim == 2
+        and weight.shape == (module.out_features, module.in_features)
         and (x.ndim == 2 or x.shape[1] == 1)
         and 0 < x.shape[0] <= 65536
         and x.shape[-1] == weight.shape[1]
         and not weight.is_inference()
         and weight.is_contiguous()
-        and weight.requires_grad
         and not module.wgrad_store.delay_wgrad_compute()
         and module.weight_names == ["weight"]
         and not module.use_bias
@@ -497,14 +591,138 @@ def _supports_sp_rmsnorm(module, x):
 
 
 def _agreed_fc2_output(recording, key, group, device):
-    cached, invalid = recording.take_row(key)
-    # All TP ranks vote, even on a local budget miss or unsupported tensor.
+    # Use the original, single FC2 vote for both eligibility and cache status.
+    # A missing local recording is a miss. A missing slot in a live queue is
+    # an order violation. Report it on every member before any reduce-scatter.
+    cached, invalid = recording.take_row(key) if recording is not None else (None, False)
     flags = torch.tensor([int(cached is not None), int(invalid)], device=device, dtype=torch.int32)
     dist.all_reduce(flags, group=group)
     hits, errors = flags.cpu().tolist()
     if errors:
         raise RuntimeError("FC2 replay order, metadata or tensor version changed")
-    return cached if hits == 4 else None
+    return cached if hits == dist.get_world_size(group) else None
+
+
+def _sp_layout(module):
+    """Only the model's shared parallel configuration defines the TP decision."""
+    config = getattr(module, "config", None)
+    return (
+        getattr(config, "experimental_attention_variant", None) == "gated_delta_net"
+        and not getattr(config, "num_moe_experts", None)
+        and getattr(config, "tensor_model_parallel_size", None) == 4
+        and getattr(config, "pipeline_model_parallel_size", None) == 4
+        and getattr(config, "virtual_pipeline_model_parallel_size", None) == 2
+        and getattr(config, "context_parallel_size", None) == 1
+    )
+
+
+def _sp_groups_valid(module):
+    """Missing or stale optional group metadata is a local miss at the vote."""
+    groups = getattr(module, "pg_collection", None)
+    return (
+        module.tp_group is getattr(groups, "tp", None)
+        and module.tp_size == groups.tp.size() == 4
+        and all(isinstance(getattr(groups, name, None), dist.ProcessGroup) for name in ("pp", "cp", "dp"))
+        and groups.pp.size() == 4
+        and groups.cp.size() == 1
+        and dist.get_world_size() == groups.tp.size() * groups.pp.size() * groups.dp.size()
+    )
+
+
+def _sp_training(module):
+    """Shared model recipe. Per-shard eligibility is checked separately."""
+    config = module.config
+    return (
+        config.hidden_dropout == config.attention_dropout == 0.0
+        and not config.fp8
+        and not config.fp4
+        and not config.cpu_offloading
+        and not config.delay_wgrad_compute
+        and not config.gradient_accumulation_fusion
+        and not config.add_bias_linear
+        and not config.tp_comm_overlap
+    )
+
+
+class _SPProjection:
+    """Backend-local inputs for one dispatch. Never attach them to the module."""
+
+    def __init__(self, recording, key, cached, comm):
+        self.recording = recording
+        self.key = key
+        self.cached = cached
+        self.comm = comm
+
+
+def _prepare_sp_projection(module, x, scope, enabled, *, legacy=False):
+    from transformer_engine import te_platform
+
+    platform = te_platform()
+    group = module.tp_group
+    if (
+        group is None
+        or not module.sequence_parallel
+        or module.parallel_mode not in ("column", "row")
+        or dist.get_world_size(group) != 4
+        or platform.is_current_stream_capturing()
+        or (not legacy and (not _sp_layout(module) or not _sp_training(module)))
+    ):
+        return None
+    backends = str(dist.get_backend_config(group)).lower().replace(" ", "").split(",")
+    if "npu:flagcx" not in backends and str(dist.get_backend(group)).lower() != "flagcx":
+        return None
+    device = torch.device("npu", platform.current_device())
+    recording = scope if legacy else _replay_recording(scope, group)
+    row = module.parallel_mode == "row"
+    weight = getattr(module, "weight", None)
+    valid = (
+        enabled
+        and module.training
+        and (
+            legacy
+            or (_sp_groups_valid(module) and module.te_quant_params is None and not module.te_return_bias)
+        )
+        and _supports_sp_linear(module, x, weight)
+        and x.device == device
+        and (not row or x.shape[0] % 4 == 0)
+        and (not hasattr(module, "layer_norm_weight") or _supports_sp_rmsnorm(module, x))
+    )
+    if not row:
+        return _prepare_sp_mc2(module, x, device, valid)
+    valid = valid and weight.requires_grad
+    # Identify the slot from the shared projection dimensions even on a rank
+    # with a missing/unsupported parameter, disabled policy or no cached data.
+    if legacy:
+        fc2 = recording is not None
+        replaying = fc2 and recording.replaying
+    else:
+        config = module.config
+        fc2 = module.out_features == config.hidden_size and module.in_features * 4 == config.ffn_hidden_size
+        # Both reentrant checkpoint engines rebuild the FC2 graph inside an
+        # autograd task. As in torch.utils.checkpoint, a negative task ID means
+        # a normal forward. Never use rank-local cache or context presence to
+        # decide whether to issue the collective.
+        replaying = (
+            fc2 and torch.is_grad_enabled() and torch._C._current_graph_task_id() >= 0
+        )
+    key = cached = None
+    if fc2:
+        if valid:
+            key = (
+                id(module), id(group), weight.data_ptr(), weight._version,
+                x.device, x.dtype, x.shape, x.stride(),
+            )
+        if replaying:
+            cached = _agreed_fc2_output(recording, key, group, device)
+            if not legacy and recording is not None:
+                recording.record_row_result(cached)
+            if cached is None:
+                return None
+        elif not valid and recording is not None:
+            recording.save_row(None, None)
+    if not valid:
+        return None
+    return _SPProjection(recording if fc2 else None, key, cached, None)
 
 
 class NPUBackend(TEFLBackendBase):
@@ -1108,61 +1326,36 @@ class NPUBackend(TEFLBackendBase):
     # ===================== GEMM =====================
 
     def sequence_parallel_linear(self, module, x, recording):
-        """Return None before computation when the caller should use its standard TE path."""
-        group = module.tp_group
-        if (
-            not module.training
-            or not module.sequence_parallel
-            or module.parallel_mode not in ("column", "row")
-            or group is None
-            or dist.get_world_size(group) != 4
-            or torch.npu.is_current_stream_capturing()
-        ):
-            return None
-        backends = str(dist.get_backend_config(group)).lower().replace(" ", "").split(",")
-        if "npu:flagcx" not in backends and str(dist.get_backend(group)).lower() != "flagcx":
-            return None
-        weight = getattr(module, "weight", None)
+        """Run the selected projection once, preserving older plugin callers."""
+        if isinstance(recording, _SPProjection):
+            plan = recording
+        else:
+            plan = _prepare_sp_projection(module, x, recording, True, legacy=True)
+            if plan is None:
+                return None
         row = module.parallel_mode == "row"
-        fc2 = row and recording is not None
-        normalized = hasattr(module, "layer_norm_weight")
-        valid = (
-            _supports_sp_linear(module, x, weight)
-            and (not row or x.shape[0] % 4 == 0)
-            and (not normalized or _supports_sp_rmsnorm(module, x))
-        )
-        cached = None
-        if fc2:
-            key = None
-            if valid:
-                key = (
-                    id(module), id(group), weight.data_ptr(), weight._version,
-                    x.device, x.dtype, x.shape, x.stride(),
-                )
-            if recording.replaying:
-                cached = _agreed_fc2_output(recording, key, group, x.device)
-                if cached is None:
-                    return None
-            elif not valid:
-                recording.save_row(None, None)
-        if not valid:
-            return None
-
+        weight = module.weight
         with module.prepare_forward_ctx(x) as inputs:
-            if normalized:
+            if hasattr(module, "layer_norm_weight"):
                 inputs, _, _ = self.rmsnorm_fwd(
                     inputs, module.layer_norm_weight, module.eps, None, None,
                     torch.bfloat16, 0, module.zero_centered_gamma,
                 )
-            output = _SequenceParallelLinear.apply(inputs, weight, group, row, cached)
-            if fc2 and not recording.replaying:
+            output = _SequenceParallelLinear.apply(
+                inputs, weight, module.tp_group, row, plan.cached, plan.comm
+            )
+            if plan.recording is not None and not plan.recording.replaying:
                 expected = (x.shape[0] // 4, *x.shape[1:-1], weight.shape[0])
                 reusable = (
                     not torch.is_grad_enabled() and output.shape == expected
                     and output.dtype == torch.bfloat16 and output.is_contiguous()
                 )
-                recording.save_row(key, output if reusable else None)
+                plan.recording.save_row(plan.key, output if reusable else None)
             return output
+
+    # The existing registration preserves these attributes via functools.wraps.
+    sequence_parallel_linear._sp_device = "npu"
+    sequence_parallel_linear._sp_prepare = _prepare_sp_projection
 
     def generic_gemm(
         self,

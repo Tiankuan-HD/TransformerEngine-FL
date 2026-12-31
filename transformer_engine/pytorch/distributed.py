@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from contextlib import contextmanager, AbstractContextManager, ContextDecorator
+from contextvars import ContextVar
 from functools import lru_cache
 from dataclasses import dataclass
 import math
@@ -267,7 +268,15 @@ class activation_recompute_forward(AbstractContextManager, ContextDecorator):
         if self.activation_recompute and not self.recompute_phase:
             activation_recompute_forward._is_first_fp8_module.append(qstate.is_first_fp8_module)
         if self.activation_recompute and self.recompute_phase:
-            qstate.is_first_fp8_module = activation_recompute_forward._is_first_fp8_module.pop(0)
+            # A retained reentrant graph may be recomputed more than once.
+            # Consume its FIFO entry exactly once, even for a pure tensor function.
+            checkpoint = getattr(self, "_reentrant_checkpoint", None)
+            if checkpoint is not None and hasattr(checkpoint, "first_fp8_module"):
+                qstate.is_first_fp8_module = checkpoint.first_fp8_module
+            else:
+                qstate.is_first_fp8_module = activation_recompute_forward._is_first_fp8_module.pop(0)
+                if checkpoint is not None:
+                    checkpoint.first_fp8_module = qstate.is_first_fp8_module
 
     def __exit__(self, *exc_details):
         global _FP8_ACTIVATION_RECOMPUTE_ENABLED, _FP8_ACTIVATION_RECOMPUTE_PHASE
@@ -326,6 +335,20 @@ def _get_active_autocast_contexts():
     return gpu_autocast_ctx, cpu_autocast_ctx
 
 
+# A backend can inspect the current user context without importing the caller.
+# Nested checkpoints, including ordinary ones, hide the enclosing context.
+_checkpoint_context = ContextVar("te_checkpoint_context", default=None)
+
+
+@contextmanager
+def _checkpoint_scope(ctx, state):
+    token = _checkpoint_context.set((ctx, state))
+    try:
+        yield
+    finally:
+        _checkpoint_context.reset(token)
+
+
 class _CheckpointFunction(torch.autograd.Function):
     """This function is adapted from torch.utils.checkpoint with
     two main changes:
@@ -371,7 +394,9 @@ class _CheckpointFunction(torch.autograd.Function):
         # Preserve torch autocast context for the backward pass
         torch_gpu_amp_ctx, torch_cpu_amp_ctx = _get_active_autocast_contexts()
 
-        with torch.no_grad(), forward_ctx:
+        ctx.tp_group = tp_group
+        ctx.recompute_ctx = recompute_ctx
+        with torch.no_grad(), forward_ctx as state, _checkpoint_scope(ctx, state):
             with activation_recompute_forward(activation_recompute=True, recompute_phase=False):
                 outputs = run_function(*args, **kwargs)
 
@@ -391,8 +416,6 @@ class _CheckpointFunction(torch.autograd.Function):
 
         fp8 = FP8GlobalStateManager.is_fp8_enabled()
         ctx.get_rng_state_tracker = get_rng_state_tracker
-        ctx.tp_group = tp_group
-        ctx.recompute_ctx = recompute_ctx
         ctx.torch_gpu_amp_ctx = torch_gpu_amp_ctx
         ctx.torch_cpu_amp_ctx = torch_cpu_amp_ctx
         ctx.fp8 = fp8
@@ -435,20 +458,25 @@ class _CheckpointFunction(torch.autograd.Function):
         if get_rng_state_tracker is not None:
             get_rng_state_tracker().set_states(ctx.fwd_cuda_rng_state_tracker)
 
-        # Compute the forward pass.
-        detached_inputs = detach_variable(inputs)
-        with torch.enable_grad(), ctx.recompute_ctx, ctx.torch_gpu_amp_ctx, ctx.torch_cpu_amp_ctx, activation_recompute_forward(
-            activation_recompute=True, recompute_phase=True
-        ), autocast(
-            enabled=ctx.fp8, recipe=ctx.fp8_recipe
-        ):
-            outputs = ctx.run_function(*detached_inputs, **ctx.kwargs)
-
-        # Set the states back to what it was at the start of this function.
-        torch.set_rng_state(bwd_cpu_rng_state)
-        _set_cuda_rng_state(bwd_cuda_rng_state, graph_safe=ctx.graph_safe_rng_state)
-        if get_rng_state_tracker is not None:
-            get_rng_state_tracker().set_states(bwd_cuda_rng_state_tracker)
+        try:
+            detached_inputs = detach_variable(inputs)
+            recompute = activation_recompute_forward(activation_recompute=True, recompute_phase=True)
+            # Reuse the marker only when no sharded input or FP8 scaling queues
+            # also need to be replayed. Keep those checkpoint protocols unchanged.
+            if not ctx.fp8 and not ctx.distribute_saved_activations:
+                recompute._reentrant_checkpoint = ctx
+            with torch.enable_grad(), ctx.recompute_ctx as state, _checkpoint_scope(
+                ctx, state
+            ), ctx.torch_gpu_amp_ctx, ctx.torch_cpu_amp_ctx, recompute, autocast(
+                enabled=ctx.fp8, recipe=ctx.fp8_recipe
+            ):
+                outputs = ctx.run_function(*detached_inputs, **ctx.kwargs)
+        finally:
+            # A failed replay must not leave the caller with the forward RNG states.
+            torch.set_rng_state(bwd_cpu_rng_state)
+            _set_cuda_rng_state(bwd_cuda_rng_state, graph_safe=ctx.graph_safe_rng_state)
+            if get_rng_state_tracker is not None:
+                get_rng_state_tracker().set_states(bwd_cuda_rng_state_tracker)
 
         if isinstance(outputs, torch.Tensor):
             outputs = (outputs,)

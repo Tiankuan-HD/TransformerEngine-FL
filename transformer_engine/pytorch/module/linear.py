@@ -14,6 +14,7 @@ import torch
 
 import transformer_engine_torch as tex
 
+from transformer_engine import te_device_type
 from transformer_engine.common.recipe import Recipe
 from transformer_engine.pytorch.torch_version import torch_version
 
@@ -43,6 +44,7 @@ from ..utils import (
     get_nvtx_range_context,
 )
 from ..distributed import (
+    _checkpoint_context,
     set_tensor_model_parallel_attributes,
     get_distributed_world_size,
     allreduce,
@@ -84,6 +86,36 @@ __all__ = ["Linear"]
 
 
 TensorOrQuantized = Union[torch.Tensor, QuantizedTensorStorage]
+
+
+def _sequence_parallel_linear(module, inp, fp8_output, fp8_grad):
+    """Offer a training projection to a registered backend before prepare_forward."""
+    if (
+        not module.sequence_parallel
+        or not hasattr(module, "pg_collection")
+        or te_device_type() == "cuda"
+    ):
+        return None
+    manager = getattr(tex, "_manager", None)
+    if manager is None:
+        return None
+
+    name = "sequence_parallel_linear"
+    try:
+        selected = manager.resolve(name)
+    except RuntimeError:
+        # A rejected implementation must still contribute a miss to any
+        # outstanding TP decision. Never retry a dispatched operation.
+        selected = None
+    for impl in manager.registry.get_implementations(name):
+        if getattr(impl.fn, "_sp_device", None) != te_device_type():
+            continue
+        enabled = selected is impl.fn and not (fp8_output or fp8_grad)
+        plan = impl.fn._sp_prepare(module, inp, _checkpoint_context.get(), enabled)
+        if plan is None or not enabled:
+            return None
+        return tex.sequence_parallel_linear(module, inp, plan)
+    return None
 
 
 @dataclass(slots=True)
@@ -1804,6 +1836,10 @@ class Linear(TransformerEngineBaseModule):
 
         if is_in_onnx_export_mode():
             return self.onnx_forward(inp, fp8_output, is_grad_enabled)
+
+        output = _sequence_parallel_linear(self, inp, fp8_output, fp8_grad)
+        if output is not None:
+            return output
 
         debug = self.is_debug_iter()
 
