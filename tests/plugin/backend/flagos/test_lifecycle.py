@@ -1,6 +1,7 @@
 import inspect
 import os
 import sys
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -114,6 +115,61 @@ def test_attention_backend_env_matrix(
             assert str(flash_ver) == "2.6.0"
         else:
             assert flash_ver is None
+
+
+@pytest.mark.parametrize(
+    "overrides, supported",
+    [
+        ({"attention_dropout": 0.1}, False),
+        ({"attention_dropout": 0.1, "is_training": False}, True),
+        ({"attn_mask_type": "padding"}, False),
+        ({"attn_mask_type": "arbitrary"}, False),
+        ({"attn_mask_type": "padding_causal", "qkv_layout": "thd_thd_thd"}, True),
+        ({"core_attention_bias_type": "post_scale_bias"}, False),
+        ({"softmax_type": "learnable"}, False),
+        ({"return_max_logit": True}, False),
+        ({"alibi_slopes_shape": (8,)}, False),
+        ({"inference_params": object()}, False),
+        ({"window_size": (31, 0)}, False),
+        ({"window_size": (-1, 0)}, True),
+        ({"window_size": (-1, 0), "attn_mask_type": "no_mask"}, False),
+    ],
+)
+@pytest.mark.parametrize("unfused", [0, 1])
+def test_flash_layout_capabilities(monkeypatch, overrides, supported, unfused):
+    """Never select an incompatible kernel, including in strict mode."""
+    monkeypatch.setenv("NVTE_FLASH_ATTN", "1")
+    monkeypatch.setenv("NVTE_FUSED_ATTN", "1")
+    monkeypatch.setenv("NVTE_UNFUSED_ATTN", str(unfused))
+    params = dict(qkv_layout="bshd_bshd_bshd", attn_mask_type="causal", is_training=True)
+    params.update(overrides)
+    flash, version, fused, _, plain, available = FlagOSBackend().get_attention_backend(
+        SimpleNamespace(**params)
+    )
+    assert bool(flash) == supported and (version is not None) == supported
+    assert plain == unfused and available == [flash, fused, plain]
+    if not supported:
+        assert not fused
+
+
+@pytest.mark.parametrize(
+    "unsupported",
+    [
+        {"context_parallel": True},
+        {"cp_size": 2, "attention_dropout": 0.2},
+        {"qkv_layout": "t3hd", "pad_between_seqs": True},
+        {"has_score_mod": True},
+        {"has_score_mod_bprop": True},
+    ],
+)
+def test_unfused_attention_does_not_drop_required_arguments(monkeypatch, unsupported):
+    """An explicit refusal is required when no implementation can represent the input."""
+    for backend in ("FLASH", "FUSED", "UNFUSED"):
+        monkeypatch.setenv(f"NVTE_{backend}_ATTN", "1")
+    params = SimpleNamespace(attn_mask_type="causal", **unsupported)
+    flash, version, fused, _, plain, available = FlagOSBackend().get_attention_backend(params)
+    assert not (flash or fused or plain)
+    assert version is None and available == [0, 0, 0]
 
 
 def test_get_flash_attention_class_reflection():

@@ -63,9 +63,40 @@ class FlagOSBackend(TEFLBackendBase):
         if not use_unfused_attention:
             logger.info_once("Disabling UnfusedDotProductAttention due to NVTE_UNFUSED_ATTN=0")
 
-        if attention_params is not None and attention_params.attn_mask_type == "arbitrary":
-            use_flash_attention = 0
-            use_fused_attention = 0
+        if attention_params is not None:
+            # Match FlashAttentionFL's static checks before entering a kernel or
+            # caching a class. This backend has no fused-attention sub-backend.
+            params = attention_params
+            mask = params.attn_mask_type
+            thd = (getattr(params, "qkv_layout", None) or "").startswith("t")
+            window = getattr(params, "window_size", None)
+            # The unfused call receives neither CP groups nor padded THD offsets
+            # nor score callbacks. Do not silently compute a different attention.
+            if (
+                getattr(params, "context_parallel", False)
+                or getattr(params, "cp_size", 1) > 1
+                or (thd and getattr(params, "pad_between_seqs", False))
+                or getattr(params, "has_score_mod", False)
+                or getattr(params, "has_score_mod_bprop", False)
+            ):
+                use_flash_attention = use_fused_attention = use_unfused_attention = 0
+            elif (
+                mask not in ("no_mask", "causal", "padding", "padding_causal")
+                or (not thd and "padding" in mask)
+                or getattr(params, "core_attention_bias_type", "no_bias") != "no_bias"
+                or getattr(params, "softmax_type", "vanilla") != "vanilla"
+                or getattr(params, "return_max_logit", False)
+                or (getattr(params, "is_training", True) and getattr(params, "attention_dropout", 0))
+                or getattr(params, "alibi_slopes_shape", None) is not None
+                or getattr(params, "inference_params", None) is not None
+                or (
+                    window is not None
+                    and tuple(window) != (-1, -1)
+                    and not ("causal" in mask and tuple(window) == (-1, 0))
+                )
+            ):
+                use_flash_attention = 0
+                use_fused_attention = 0
 
         flash_attention_backend = PkgVersion("2.6.0") if use_flash_attention else None
         fused_attention_backend = NVTE_Fused_Attn_Backend.NVTE_No_Backend
