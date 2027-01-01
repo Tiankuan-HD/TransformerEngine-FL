@@ -30,6 +30,7 @@ eager; it surfaces as ``AssertionError: ... incorrect fake`` only under
 
 from __future__ import annotations
 
+import os
 from typing import Optional, Tuple
 
 import torch
@@ -56,6 +57,10 @@ def _row_tile_shape(triton, hidden_size):
         return 256, 1
     cols = min(1024, max(32, triton.next_power_of_2(hidden_size)))
     return (4 if cols <= 512 else 2), cols
+
+
+def _ascending_sum_enabled():
+    return os.getenv("NVTE_NPU_MOE_ASCENDING_SUM") == "1"
 
 
 def _launch_row_gather(
@@ -340,6 +345,16 @@ def unpermute_with_mask_map(
 
     from .triton_permutation_kernels import _unpermute_kernel_npu
 
+    # The public mask map stores descending expert IDs. For the opt-in BF16
+    # path, reproduce the original expert-major scatter_add reduction order.
+    ascending_experts = (
+        _ascending_sum_enabled()
+        and inp.device.type == "npu"
+        and inp.dtype == torch.bfloat16
+        and merging_probs is None
+        and pad_offsets is None
+    )
+
     output = torch.empty((num_tokens, hidden_size), dtype=inp.dtype, device=inp.device)
     if permuted_probs is not None:
         unpermuted_probs = torch.empty(
@@ -380,6 +395,7 @@ def unpermute_with_mask_map(
             EXPERTS=num_experts,
             HIDDEN=hidden_size,
             WITH_WEIGHTS=merging_probs is not None,
+            ASCENDING_EXPERTS=ascending_experts,
             ROWS=rows,
             COLS=cols,
         )
@@ -416,6 +432,7 @@ def unpermute_with_mask_map(
         WITH_MERGING_PROBS=merging_probs is not None,
         PERMUTE_PROBS=permuted_probs is not None,
         FUSION_UNPAD=pad_offsets is not None,
+        ASCENDING_EXPERTS=ascending_experts,
         npu_token_count=num_tokens,
     )
     return output, unpermuted_probs

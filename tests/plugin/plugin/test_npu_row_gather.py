@@ -150,3 +150,76 @@ def test_other_gather_shapes_keep_working(n, h, dtype):
     actual = torch.empty_like(x)
     _launch_row_gather(x, source, None, None, actual, None, n, h, mask_map=False)
     torch.testing.assert_close(actual, x.index_select(0, source.long()), rtol=0, atol=0)
+
+
+def _set_sum_order(monkeypatch, flag):
+    key = "NVTE_NPU_MOE_ASCENDING_SUM"
+    if flag is None:
+        monkeypatch.delenv(key, raising=False)
+    else:
+        monkeypatch.setenv(key, flag)
+
+
+def _exact(actual, expected):
+    torch.testing.assert_close(actual.detach().cpu(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    "flag,h,e,dtype,ascending",
+    [
+        pytest.param("1", 3072, 256, torch.bfloat16, True, id="on"),
+        pytest.param("0", 3072, 256, torch.bfloat16, False, id="off"),
+        pytest.param(None, 3072, 256, torch.bfloat16, False, id="unset"),
+        pytest.param("1", 2048, 256, torch.bfloat16, True, id="width"),
+        pytest.param("1", 3072, 128, torch.bfloat16, True, id="experts"),
+        pytest.param("1", 6144, 257, torch.bfloat16, True, id="nonpower"),
+        pytest.param("1", 3072, 256, torch.float16, False, id="fp16"),
+    ],
+)
+def test_mask_map_expert_sum_order(monkeypatch, flag, h, e, dtype, ascending):
+    """The opt-in changes traversal only, including permute backward with FP32 dP."""
+    _set_sum_order(monkeypatch, flag)
+    mask = torch.zeros(3, e, dtype=torch.bool)
+    mask[0, [0, 1, e - 1]] = True
+    mask[2, -1] = True
+    x = torch.ones(3, h, device="npu", dtype=dtype, requires_grad=True)
+    p = mask.float().to("npu").requires_grad_()
+    a, b, mapping = moe_permute_with_probs(x, p, mask.to("npu"), 4)
+    m = mapping.cpu()
+    assert m.shape == (3, 2 * e + 1) and m.dtype == torch.int32
+    assert m[:, -1].tolist() == [3, 0, 1]
+    assert m[0, :3].tolist() == [2, 1, 0] and m[0, e : e + 3].tolist() == [e - 1, 1, 0]
+    assert m[2, [0, e]].tolist() == [3, e - 1]
+
+    # In FP32, (-4096 + 2**-14) rounds to -4096. Odd columns detect BF16 step rounding.
+    tiny, small = 2**-14, 2**-10
+    rows = torch.tensor([[4096, 1], [-4096, small], [tiny, -1], [2, 3]], dtype=dtype)
+    values = rows.repeat(1, h // 2).to("npu")
+    expected = torch.tensor([[tiny if ascending else 0, small], [0, 0], [2, 3]], dtype=dtype)
+    expected = expected.repeat(1, h // 2)
+    _exact(moe_unpermute(values, mapping, restore_shape=x.shape), expected)
+    db = torch.arange(4, dtype=torch.float32) + 2**-12
+    dx, dp = torch.autograd.grad((a, b), (x, p), (-values, db.to("npu")))
+    expected_dp = torch.zeros_like(mask, dtype=torch.float32)
+    expected_dp[0, [0, 1, e - 1]] = db[:3]
+    expected_dp[2, -1] = db[3]
+    _exact(dx, -expected)
+    _exact(dp, expected_dp)
+
+    if ascending:
+        # Weighted merge and padded inputs retain descending order even when enabled.
+        expected[0, ::2] = 0
+        offsets = torch.arange(e).clamp_max(2).to("npu")
+        # Align each nonempty chunk to two rows. Poison both gaps with nonzero data.
+        padded = rows[[0, 3, 1, 3, 2, 3]].repeat(1, h // 2).to("npu")
+        result = moe_unpermute(padded, mapping, restore_shape=x.shape, pad_offsets=offsets)
+        _exact(result, expected)
+
+        weights = mask.float()
+        weights[0, -1] = 0.5
+        merged = moe_unpermute(
+            values, mapping, merging_probs=weights.to("npu"), restore_shape=x.shape
+        )
+        first = rows[2].float() * 0.5 + rows[1].float() + rows[0].float()
+        expected[0] = first.to(dtype).repeat(h // 2)
+        _exact(merged, expected)

@@ -156,6 +156,7 @@ def _unpermute_kernel_npu(
     FUSION_UNPAD: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
     npu_token_count,
+    ASCENDING_EXPERTS: tl.constexpr = False,
 ):
     data_type = input_ptr.dtype.element_ty
     compute_type = tl.float32
@@ -185,7 +186,8 @@ def _unpermute_kernel_npu(
             + pid_t * stride_row_id_map_token
             + num_experts * 2 * stride_row_id_map_expert
         )
-        for idx in tl.range(n_routed):
+        for visit in tl.range(n_routed):
+            idx = n_routed - 1 - visit if ASCENDING_EXPERTS else visit
             src_row = tl.load(
                 row_id_map_ptr + pid_t * stride_row_id_map_token + idx * stride_row_id_map_expert
             ).to(tl.int64)
@@ -470,6 +472,7 @@ def _combine_mask_map_rows(
     WITH_WEIGHTS: tl.constexpr,
     ROWS: tl.constexpr,
     COLS: tl.constexpr,
+    ASCENDING_EXPERTS: tl.constexpr = False,
 ):
     hidden_tiles: tl.constexpr = tl.cdiv(HIDDEN, COLS)
     tasks = tl.cdiv(num_tokens, ROWS) * hidden_tiles
@@ -483,14 +486,15 @@ def _combine_mask_map_rows(
         acc = tl.full((ROWS, COLS), 0, tl.float32)
         for route in tl.range(tl.max(counts, 0)):
             active = valid & (route < counts)
-            src = tl.load(row_base + route * stride_map_expert, active, other=0).to(tl.int64)
+            slot = tl.where(active, counts - route - 1, 0) if ASCENDING_EXPERTS else route
+            src = tl.load(row_base + slot * stride_map_expert, active, other=0).to(tl.int64)
             values = tl.load(
                 inp + src[:, None] * stride_input_row + hidden[None, :] * stride_input_hidden,
                 active[:, None] & hidden_mask,
                 other=0,
             ).to(tl.float32)
             if WITH_WEIGHTS:
-                expert = tl.load(row_base + (EXPERTS + route) * stride_map_expert, active, other=0)
+                expert = tl.load(row_base + (EXPERTS + slot) * stride_map_expert, active, other=0)
                 weight = tl.load(
                     weights
                     + rows.to(tl.int64) * stride_weight_token
