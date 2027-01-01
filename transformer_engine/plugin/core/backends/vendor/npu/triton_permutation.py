@@ -30,6 +30,7 @@ eager; it surfaces as ``AssertionError: ... incorrect fake`` only under
 
 from __future__ import annotations
 
+import logging
 import os
 from functools import lru_cache
 from typing import Optional, Tuple
@@ -39,6 +40,10 @@ import torch
 
 _NPU_MAX_GRID = 65535
 _MIN_PERSISTENT_ROWS = 4096
+# Leave space in the 910C's 192 KiB UB for compiler temporaries. Budget
+# 16 bytes per column for BF16 I/O, conversion and FP32 accumulation.
+_ROW_UB_BYTES = 128 * 1024
+_DMA_BYTES = 32
 # Indexed loads need address vectors and gather scratch in addition to data.
 _MAP_TILE_ELEMENTS = 4096
 _INDEXED_TILE_ELEMENTS = 1024
@@ -89,6 +94,26 @@ def _moe_fast_path_enabled(device):
     )
 
 
+@lru_cache(maxsize=2)
+def _log_compact_combine(ascending):
+    logging.getLogger(__name__).info(
+        "[Ascend MoE] compact combine, expert sum order=%s",
+        "ascending" if ascending else "descending",
+    )
+
+
+def _use_whole_rows(inp, hidden_size):
+    return (
+        inp.dtype == torch.bfloat16
+        and inp.ndim == 2
+        and inp.shape[1] == hidden_size
+        and inp.stride(1) == 1
+        and 0 < hidden_size * 16 <= _ROW_UB_BYTES
+        and hidden_size * inp.element_size() % _DMA_BYTES == 0
+        and _moe_fast_path_enabled(inp.device)
+    )
+
+
 def _compact_expert_bits(num_tokens, num_experts):
     """Return the expert field width if all counts and keys fit signed int32."""
     routes = num_tokens * num_experts
@@ -111,7 +136,21 @@ def _launch_row_gather(
     from .triton_permutation_kernels import _gather_permutation_rows
 
     rows, cols = _row_tile_shape(triton, hidden_size)
-    if hidden_size == 2048 and num_rows >= 4096 and inp.dtype in (torch.float16, torch.bfloat16):
+    if (
+        num_rows >= _MIN_PERSISTENT_ROWS
+        and inp.dtype in (torch.float16, torch.bfloat16)
+        and (
+            hidden_size == 2048
+            or (
+                not mask_map
+                and inp.dtype == torch.bfloat16
+                and inp.stride(1) == 1
+                and cols == 1024
+                and hidden_size % cols == 0
+                and _moe_fast_path_enabled(inp.device)
+            )
+        )
+    ):
         # Larger row tiles and a bounded persistent grid amortize scheduling
         # overhead for the large 16-bit gathers used by MoE chunk sorting.
         rows = 8 if mask_map else 16
@@ -313,10 +352,10 @@ def permute_with_mask_map(
     if (
         pad_offsets is None
         and scale is None
-        and hidden_size in (2048, 4096)
-        and num_out_tokens >= 4096
+        and num_out_tokens >= _MIN_PERSISTENT_ROWS
         and _supports_row_tiles(inp, num_tokens, hidden_size)
         and inp.dtype in (torch.float16, torch.bfloat16)
+        and (hidden_size in (2048, 4096) or _use_whole_rows(inp, hidden_size))
     ):
         from .triton_permutation_kernels import _scatter_mask_map_rows
 
@@ -462,6 +501,30 @@ def unpermute_with_mask_map(
         and permuted_probs is None
         and _supports_row_tiles(inp, num_tokens, hidden_size)
     ):
+        if (
+            merging_probs is None
+            and num_tokens >= _MIN_PERSISTENT_ROWS
+            and _use_whole_rows(inp, hidden_size)
+            and inp.is_contiguous()
+            and 0 < inp.shape[0] <= num_tokens * num_experts
+            and row_id_map.device == inp.device
+            and row_id_map.dtype == torch.int32
+            and row_id_map.is_contiguous()
+        ):
+            from .triton_permutation_kernels import _combine_mask_map_rows_compact
+
+            _combine_mask_map_rows_compact[(min(num_tokens, 768),)](
+                inp,
+                row_id_map,
+                output,
+                num_tokens,
+                EXPERTS=num_experts,
+                HIDDEN=hidden_size,
+                ASCENDING_EXPERTS=ascending_experts,
+            )
+            _log_compact_combine(ascending_experts)
+            return output, unpermuted_probs
+
         from .triton_permutation_kernels import _combine_mask_map_rows
 
         rows, cols = _row_tile_shape(triton, hidden_size)

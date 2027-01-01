@@ -787,3 +787,26 @@ def _row_map_write_compact(
                 tl.store(row + slot, best >> EXPERT_BITS, live)
                 tl.store(row + EXPERTS + slot, best & ((1 << EXPERT_BITS) - 1), live)
                 keys = tl.where(keys == best[:, None], -1, keys)
+
+
+@triton.jit(do_not_specialize=["num_tokens"])
+def _combine_mask_map_rows_compact(
+    inp,
+    row_map,
+    output,
+    num_tokens,
+    EXPERTS: tl.constexpr,
+    HIDDEN: tl.constexpr,
+    ASCENDING_EXPERTS: tl.constexpr,
+):
+    """One contiguous BF16 row per task. Keep the FP32 addition chain serial."""
+    cols = tl.arange(0, HIDDEN)
+    for token in range(tl.program_id(0), num_tokens, tl.num_programs(0)):
+        row = row_map + token.to(tl.int64) * (2 * EXPERTS + 1)
+        count = tl.load(row + 2 * EXPERTS)
+        acc = tl.full((HIDDEN,), 0.0, tl.float32)
+        for visit in tl.range(count):
+            slot = count - 1 - visit if ASCENDING_EXPERTS else visit
+            src = tl.load(row + slot).to(tl.int64)
+            acc += tl.load(inp + src * HIDDEN + cols).to(tl.float32)
+        tl.store(output + token.to(tl.int64) * HIDDEN + cols, acc.to(inp.dtype.element_ty))

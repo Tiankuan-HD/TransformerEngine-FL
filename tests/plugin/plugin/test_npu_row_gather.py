@@ -14,6 +14,7 @@ pytestmark = pytest.mark.skipif(not torch.npu.is_available(), reason="NPU is req
 
 from transformer_engine.pytorch.permutation import (
     moe_permute,
+    moe_permute_and_pad_with_probs,
     moe_permute_with_probs,
     moe_sort_chunks_by_index,
     moe_sort_chunks_by_index_with_probs,
@@ -26,6 +27,9 @@ from transformer_engine.plugin.core.backends.vendor.npu.triton_permutation impor
 )
 from transformer_engine.plugin.core.backends.vendor.npu.triton_permutation_kernels import (
     _chunk_sort_expand,
+    _combine_mask_map_rows,
+    _combine_mask_map_rows_compact,
+    _gather_permutation_rows,
     _row_map_block_offsets,
     _row_map_scan_blocks,
     _row_map_write,
@@ -192,6 +196,78 @@ def _exact(actual, expected):
 
 
 @pytest.mark.parametrize(
+    "flag,n,dtype,h",
+    [
+        pytest.param("1", 4097, torch.bfloat16, 3072, id="cold"),
+        pytest.param("1", 4096, torch.bfloat16, 3072, id="threshold"),
+        pytest.param("1", 4095, torch.bfloat16, 3072, id="short"),
+        pytest.param("1", 4097, torch.float32, 3072, id="fp32"),
+        pytest.param("1", 4097, torch.bfloat16, 6144, id="wide"),
+        pytest.param("0", 4097, torch.bfloat16, 3072, id="off"),
+        pytest.param(None, 4097, torch.bfloat16, 3072, id="unset"),
+    ],
+)
+def test_moe_3072_round_trip(request, monkeypatch, flag, n, dtype, h):
+    """Run [cold] alone in a fresh process, without warmup or allocator reservations."""
+    fast = _set_sum_order(monkeypatch, flag) and n >= 4096 and dtype == torch.bfloat16
+    expand = _record_launches(request, _chunk_sort_expand)
+    scatter = _record_launches(request, _scatter_mask_map_rows, "HIDDEN", "PACKED", "WITH_PROBS")
+    gather = _record_launches(
+        request, _gather_permutation_rows, "MASK_MAP", "WITH_PROBS", "ROWS", "COLS"
+    )
+
+    # 8 x 32 int64 chunks. Chunk zero is live, every local expert 31 is empty.
+    # Odd tokens have no routes. The last tile can contain just one live row.
+    t, e = 1025, 256
+    i = torch.arange(n)
+    row, slot = i // 8, i % 8
+    mask = torch.zeros(t, e, dtype=torch.bool)
+    mask[2 * row, (row + slot) % 8 * 32 + (3 * row + slot) % 31] = True
+    counts = mask.sum(0).view(8, 32)
+    expert, src = mask.T.nonzero(as_tuple=True)
+    assert src.numel() == n and counts[0, 0] > 0 and not counts[:, -1].any()
+    order = (expert % 32).argsort(stable=True)
+    idx = torch.arange(e)
+    rng = torch.Generator().manual_seed(35)
+    x, dy = [torch.randint(-2, 3, (t, h), generator=rng).to(dtype) for _ in range(2)]
+    p = torch.randint(1, 9, (t, e), generator=rng).float() * mask / 64
+    p[0, 0] = 0  # A selected zero-probability slot must clear its activation.
+    signs = (1 - 2 * (idx % 2)).float()
+    x_dev, p_dev = x.to("npu").requires_grad_(), p.to("npu").requires_grad_()
+    a, b, mapping = moe_permute_with_probs(x_dev, p_dev, mask.to("npu"), n)
+    c, d = moe_sort_chunks_by_index_with_probs(
+        a, b, counts.ravel().to("npu"), idx.view(8, 32).T.ravel().to("npu")
+    )
+    prob = p[src, expert]
+    rows = x[src].masked_fill((prob == 0)[:, None], 0)
+    _exact(a, rows)
+    _exact(b, prob)
+    _exact(c, rows[order])
+    _exact(d, prob[order])
+    weighted = (c.float() * (d * signs[expert[order]].to("npu"))[:, None]).to(dtype)
+    restored = moe_sort_chunks_by_index(
+        weighted, counts.T.ravel().to("npu"), idx.view(32, 8).T.ravel().to("npu")
+    )
+    _exact(restored, (rows * (prob * signs[expert])[:, None]).to(dtype))
+    y = moe_unpermute(restored, mapping, restore_shape=x.shape)
+    dx, dp = torch.autograd.grad(y, (x_dev, p_dev), dy.to("npu"))
+    # All products and sums of at most eight small dyadics are exact in BF16.
+    scale = (p * signs).sum(1, keepdim=True)
+    _exact(y, (x * scale).to(dtype))
+    _exact(dx, (dy * scale).to(dtype))
+    _exact(dp, (x.float() * dy).sum(1, keepdim=True) * signs * (p != 0))
+
+    assert len(expand) == 2
+    assert scatter == ([(h, False, True), (h, False, False)] if fast else [])
+    tile = 16 if fast else 2
+    assert [g for g in gather if not g[0]] == [
+        (False, probs, tile, 1024) for probs in (True, False, False, True)
+    ]
+    mask_tiles = [] if fast else [(True, True, 2, 1024), (True, False, 2, 1024)]
+    assert [g for g in gather if g[0]] == mask_tiles
+
+
+@pytest.mark.parametrize(
     "flag,h,e,dtype,ascending",
     [
         pytest.param("1", 3072, 256, torch.bfloat16, True, id="on"),
@@ -250,6 +326,93 @@ def test_mask_map_expert_sum_order(monkeypatch, flag, h, e, dtype, ascending):
         first = rows[2].float() * 0.5 + rows[1].float() + rows[0].float()
         expected[0] = first.to(dtype).repeat(h // 2)
         _exact(merged, expected)
+
+
+@pytest.mark.parametrize(
+    "flag,t,e,h,layout",
+    [
+        pytest.param("1", 4095, 256, 3072, "dense", id="below"),
+        pytest.param("1", 4096, 256, 3072, "dense", id="lower"),
+        pytest.param("1", 4097, 256, 3072, "dense", id="tail"),
+        pytest.param("1", 16384, 256, 3072, "dense", id="upper"),
+        pytest.param("1", 16385, 256, 3072, "dense", id="above"),
+        pytest.param("1", 4097, 128, 2048, "dense", id="experts"),
+        pytest.param("1", 4097, 512, 6144, "dense", id="wide"),
+        pytest.param("1", 4097, 257, 4096, "dense", id="nonpower"),
+        pytest.param("1", 4097, 192, 3074, "dense", id="unaligned"),
+        pytest.param("1", 4097, 128, 8192, "dense", id="ub-limit"),
+        pytest.param("1", 4097, 128, 8208, "dense", id="over-ub"),
+        pytest.param("1", 8193, 512, 2048, "dense", id="key-overflow"),
+        pytest.param("1", 4097, 256, 3072, "strided", id="strided"),
+        pytest.param("1", 4097, 512, 6144, "strided", id="strided-wide"),
+        pytest.param("0", 4097, 256, 3072, "strided", id="strided-off"),
+        pytest.param("0", 4097, 512, 6144, "strided", id="wide-off"),
+        pytest.param("0", 4097, 256, 3072, "dense", id="off"),
+        pytest.param(None, 4097, 256, 3072, "dense", id="unset"),
+        pytest.param("true", 4097, 256, 3072, "dense", id="invalid"),
+    ],
+)
+def test_compact_mask_map(request, monkeypatch, flag, t, e, h, layout):
+    """Check every slot, including zero fill and the last token of a partial block."""
+    fast = _set_sum_order(monkeypatch, flag)
+    ascending = flag == "1"
+    whole_row = fast and h % 16 == 0 and h <= 8192
+    compact_combine = whole_row and t >= 4096 and layout == "dense"
+    bits = (e - 1).bit_length()
+    compact_write = fast and t >= 4096 and layout == "dense" and t * e <= 1 << (31 - bits)
+    writes = _record_launches(request, _row_map_write_compact, "EXPERT_BITS")
+    combines = _record_launches(request, _combine_mask_map_rows_compact, "ASCENDING_EXPERTS")
+    old_writes = _record_launches(request, _row_map_write)
+    old_combines = _record_launches(request, _combine_mask_map_rows, "ASCENDING_EXPERTS")
+    scatters = _record_launches(request, _scatter_mask_map_rows)
+    mask = torch.zeros(t, e, dtype=torch.bool)
+    mask[:, 0] = True
+    mask[0, [1, e - 1]] = True
+    mask[1] = False
+    mask[15:17, :8] = True
+    mask[127:129, -1] = True
+    mask[-1] = True  # The writer must not truncate to top-8.
+    expert, src = mask.T.nonzero(as_tuple=True)
+    n = src.numel()
+    expected_map = torch.zeros(t, 2 * e + 1, dtype=torch.int32)
+    expected_map[:, -1] = mask.sum(1)
+    slot = expected_map[src, -1] - mask.cumsum(1, dtype=torch.int32)[src, expert]
+    expected_map[src, slot] = torch.arange(n, dtype=torch.int32)
+    expected_map[src, e + slot] = expert.int()
+
+    device_mask = mask.to("npu")
+    if layout == "strided":
+        device_mask = torch.stack((device_mask, device_mask), dim=2)[:, :, 0]
+        assert not device_mask.is_contiguous()
+    x = torch.ones((t, h), device="npu", dtype=torch.bfloat16, requires_grad=True)
+    p = mask.float().to("npu").requires_grad_()
+    a, b, mapping = moe_permute_with_probs(x, p, device_mask, n)
+    _exact(mapping, expected_map)
+    assert writes == ([(bits,)] if compact_write else [])
+    assert len(old_writes) == int(not compact_write)
+    assert len(scatters) == int(whole_row or h in (2048, 4096))
+    _exact(a, torch.ones(n, h, dtype=x.dtype))
+    _exact(b, torch.ones(n, dtype=p.dtype))
+
+    # The two columns detect reversed order and intermediate BF16 rounding.
+    tiny, small = 2**-14, 2**-10
+    pairs = torch.ones(n, 2, dtype=torch.bfloat16)
+    pairs[src == 0] = torch.tensor([[4096, 1], [-4096, small], [tiny, -1]], dtype=pairs.dtype)
+    width = h + 8 if layout == "strided" else h
+    values = pairs.repeat(1, width // 2).to("npu")[:, :h]
+    expected = expected_map[:, -1:].to(pairs.dtype).repeat(1, 2)
+    expected[0, 0], expected[0, 1] = tiny if ascending else 0, small
+    expected = expected.repeat(1, h // 2)
+    _exact(moe_unpermute(values, mapping, restore_shape=x.shape), expected)
+    assert combines == ([(ascending,)] if compact_combine else [])
+    assert old_combines == ([] if compact_combine else [(ascending,)])
+    db = torch.arange(n, dtype=torch.float32) + 0.25
+    dx, dp = torch.autograd.grad((a, b), (x, p), (-values, db.to("npu")))
+    expected_dp = torch.zeros(t, e, dtype=torch.float32)
+    expected_dp[src, expert] = db
+    _exact(dx, -expected)
+    _exact(dp, expected_dp)
+    assert len(combines) == int(compact_combine)  # dP uses the general kernel.
 
 
 @pytest.mark.parametrize(
@@ -351,6 +514,49 @@ def test_compact_key_boundary(request, monkeypatch, flag, e, limit):
     assert all(tile * e <= 4096 for (tile,) in general)
 
 
+@pytest.mark.parametrize("flag", ["1", "0"], ids=["on", "off"])
+def test_padding_and_weighted_merge_gradients(request, monkeypatch, flag):
+    """Check gaps and both activation and probability gradients through the public APIs."""
+    _set_sum_order(monkeypatch, flag)
+    compact = _record_launches(request, _combine_mask_map_rows_compact)
+    scatter = _record_launches(request, _scatter_mask_map_rows)
+    mask = torch.arange(5)[:, None] < torch.tensor([3, 0, 5, 4])
+    expert, src = mask.T.nonzero(as_tuple=True)
+    offsets = torch.tensor([0, 1, 1, 4])
+    dst = torch.arange(len(src)) + offsets[expert]
+    x = torch.arange(1, 6, dtype=torch.bfloat16)[:, None].repeat(1, 128)
+    p = (torch.arange(1, 21).view_as(mask) * mask).float() / 32
+    a = x.to("npu").requires_grad_()
+    b = p.to("npu").requires_grad_()
+    y, q, mapping, pad, aligned = moe_permute_and_pad_with_probs(
+        a, b, mask.to("npu"), mask.sum(0).to("npu"), 4
+    )
+    _exact(pad, offsets)
+    _exact(aligned, torch.tensor([4, 0, 8, 4]))
+    rows = torch.zeros(16, x.shape[1], dtype=x.dtype)
+    rows[dst] = x[src]
+    expected_probs = torch.zeros(16)
+    expected_probs[dst] = p[src, expert]
+    _exact(y, rows)
+    _exact(q, expected_probs)
+    dy = torch.ones_like(y)
+    dq = torch.arange(16, dtype=p.dtype)
+    dx, dp = torch.autograd.grad((y, q), (a, b), (dy, dq.to("npu")))
+    expected_dp = torch.zeros_like(p)
+    expected_dp[src, expert] = dq[dst]
+    _exact(dx, mask.sum(1, keepdim=True).to(x.dtype).expand_as(x))
+    _exact(dp, expected_dp)
+
+    values = y.detach().requires_grad_()
+    weights = b.detach().requires_grad_()
+    merged = moe_unpermute(values, mapping, weights, restore_shape=x.shape, pad_offsets=pad)
+    _exact(merged, (x * p.sum(1, keepdim=True)).to(x.dtype))
+    dv, dw = torch.autograd.grad(merged, (values, weights), torch.ones_like(merged))
+    _exact(dv, expected_probs[:, None].to(x.dtype).expand_as(rows))
+    _exact(dw, x.float().sum(1, keepdim=True) * mask)
+    assert not compact and not scatter
+
+
 @pytest.mark.parametrize(
     "sizes",
     [
@@ -379,6 +585,46 @@ def test_chunk_search_boundaries(request, monkeypatch, sizes):
     _exact(dx, x[inverse])
     _exact(dp, p[inverse])
     assert len(launches) == 1
+
+
+@pytest.mark.parametrize("stage", ["row", "combine", "chunk"])
+def test_permutation_launch_error_propagates(request, monkeypatch, stage):
+    """Inject a host exception before launch. No device fault or fallback retry."""
+    fast = _set_sum_order(monkeypatch, "1")
+    kernel = {
+        "row": _row_map_write_compact if fast else _row_map_write,
+        "combine": _combine_mask_map_rows_compact if fast else _combine_mask_map_rows,
+        "chunk": _chunk_sort_expand,
+    }[stage]
+    other_write = _record_launches(request, _row_map_write if fast else _row_map_write_compact)
+    other_combine = _record_launches(
+        request, _combine_mask_map_rows if fast else _combine_mask_map_rows_compact
+    )
+    attempts = []
+    error = RuntimeError(f"injected {stage} launch failure")
+
+    def fail(*_args, **_kwargs):
+        attempts.append(stage)
+        raise error
+
+    kernel.add_pre_run_hook(fail)
+    request.addfinalizer(lambda: kernel.pre_run_hooks.remove(fail))
+    x = torch.ones(4096, 3072, device="npu", dtype=torch.bfloat16)
+    mask = torch.zeros(4096, 256, dtype=torch.bool)
+    mask[:, 0] = True
+    if stage == "combine":
+        values, mapping = moe_permute(x, mask.to("npu"), len(x), map_type="mask")
+    with pytest.raises(RuntimeError) as caught:
+        if stage == "row":
+            moe_permute(x, mask.to("npu"), len(x), map_type="mask")
+        elif stage == "combine":
+            moe_unpermute(values, mapping, restore_shape=x.shape)
+        else:
+            moe_sort_chunks_by_index(
+                x, torch.tensor([len(x)], device="npu"), torch.arange(1, device="npu")
+            )
+    assert caught.value is error and attempts == [stage]
+    assert not other_write and not other_combine
 
 
 @pytest.mark.parametrize("flag", ["1", "0"], ids=["on", "off"])
