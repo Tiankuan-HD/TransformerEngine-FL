@@ -3,6 +3,8 @@
 
 """Check gather tiling through chunk autograd and sparse mask-map semantics."""
 
+import os
+
 import numpy as np
 import pytest
 import torch
@@ -18,12 +20,16 @@ from transformer_engine.pytorch.permutation import (
     moe_unpermute,
 )
 from transformer_engine.plugin.core.backends.vendor.npu.triton_permutation import (
+    _compact_expert_bits,
     _launch_row_gather,
     make_row_id_map,
 )
 from transformer_engine.plugin.core.backends.vendor.npu.triton_permutation_kernels import (
     _chunk_sort_expand,
+    _row_map_block_offsets,
+    _row_map_scan_blocks,
     _row_map_write,
+    _row_map_write_compact,
     _row_map_write_tiled,
     _scatter_mask_map_rows,
 )
@@ -174,6 +180,11 @@ def _set_sum_order(monkeypatch, flag):
         monkeypatch.delenv(key, raising=False)
     else:
         monkeypatch.setenv(key, flag)
+    # The sum order never determines whether the compact kernels should launch.
+    soc = torch.npu.get_device_properties(torch.npu.current_device()).name
+    return soc.startswith(("Ascend910_93", "Ascend910C")) and os.getenv(
+        "NVTE_NPU_MOE_FAST_PATH", "auto"
+    ) in ("auto", "1")
 
 
 def _exact(actual, expected):
@@ -241,6 +252,39 @@ def test_mask_map_expert_sum_order(monkeypatch, flag, h, e, dtype, ascending):
         _exact(merged, expected)
 
 
+@pytest.mark.parametrize(
+    "e,bits", [(1, 0), (2, 1), (128, 7), (192, 8), (256, 8), (257, 9), (512, 9)]
+)
+def test_compact_key_range(e, bits):
+    # The largest possible pair is (T * E - 1, E - 1). For E == 1
+    # the inclusive prefix reaches the signed limit before the key does.
+    last = min(torch.iinfo(torch.int32).max, 1 << (31 - bits)) // e
+    assert _compact_expert_bits(last, e) == bits
+    assert _compact_expert_bits(last + 1, e) is None
+    assert _compact_expert_bits(0, e) is None
+    assert _compact_expert_bits(last, 0) is None
+
+
+@pytest.mark.parametrize("flag", ["1", "0"], ids=["on", "off"])
+def test_single_expert_large_grid(request, monkeypatch, flag):
+    """Cross the physical grid limit, a scan segment and the last partial block."""
+    fast = _set_sum_order(monkeypatch, flag)
+    scan = _record_launches(request, _row_map_scan_blocks, "TOKENS")
+    offsets = _record_launches(request, _row_map_block_offsets, "WIDTH")
+    writes = _record_launches(request, _row_map_write_compact, "EXPERT_BITS")
+    t = 65536 * 128 + 1
+    src = [0, 127, 128, 131071, 131072, t - 2, t - 1]
+    mask = torch.zeros(t, 1, dtype=torch.bool)
+    mask[src] = True
+    actual = make_row_id_map(mask.to("npu"), t, 1)
+    expected = torch.zeros(t, 3, dtype=torch.int32)
+    expected[src, 0] = torch.arange(len(src), dtype=torch.int32)
+    expected[src, -1] = 1
+    _exact(actual, expected)
+    assert scan == [(128,)] and offsets == [(1024,)]
+    assert writes == ([(0,)] if fast else [])
+
+
 @pytest.mark.parametrize("flag", ["1", "0"], ids=["on", "off"])
 @pytest.mark.parametrize(
     "t,e,stride,dtype,width",
@@ -272,6 +316,39 @@ def test_wide_mask(request, monkeypatch, flag, t, e, stride, dtype, width):
     expected[src, e + slot] = expert.int()
     _exact(actual, expected)
     assert tiled == [(width,)] and not general
+
+
+@pytest.mark.parametrize("flag", ["1"], ids=["on"])
+@pytest.mark.parametrize("e,limit", [(128, 131072), (256, 32768), (512, 8192)])
+def test_compact_key_boundary(request, monkeypatch, flag, e, limit):
+    """A tiny allocation hint must not let an unsafe key reach the compact writer."""
+    fast = _set_sum_order(monkeypatch, flag)
+    writes = _record_launches(request, _row_map_write_compact, "EXPERT_BITS", "TOKENS")
+    general = _record_launches(request, _row_map_write, "TOKENS")
+    bits = (e - 1).bit_length()
+    # The last token's first slot exercises the actual INT32_MAX key.
+    mask = torch.ones(limit, e, dtype=torch.bool, device="npu")
+    mapping = make_row_id_map(mask, limit, e).cpu()
+    expert = torch.arange(e - 1, -1, -1, dtype=torch.int32)
+    expected_rows = expert * limit + torch.arange(limit, dtype=torch.int32)[:, None]
+    assert torch.equal(mapping[:, :e], expected_rows)
+    assert torch.equal(mapping[:, e : 2 * e], expert.expand(limit, e))
+    assert (mapping[:, -1] == e).all()
+    assert (int(mapping[-1, 0]) << bits) | int(mapping[-1, e]) == torch.iinfo(torch.int32).max
+    assert writes == ([(bits, min(16, 4096 // e))] if fast else [])
+    assert len(general) == int(not fast)
+
+    t = limit + 1
+    mask = torch.zeros(t, e, dtype=torch.bool)
+    mask[0, 0] = True
+    mask[-1, [0, e - 1]] = True
+    mapping = make_row_id_map(mask.to("npu"), t, e, num_out_tokens=1)
+    expected = torch.zeros(t, 2 * e + 1, dtype=torch.int32)
+    expected[0, -1] = 1
+    expected[-1, [0, 1, e, -1]] = torch.tensor([2, 1, e - 1, 2], dtype=torch.int32)
+    _exact(mapping, expected)
+    assert len(writes) == int(fast) and len(general) == int(not fast) + 1
+    assert all(tile * e <= 4096 for (tile,) in general)
 
 
 @pytest.mark.parametrize(

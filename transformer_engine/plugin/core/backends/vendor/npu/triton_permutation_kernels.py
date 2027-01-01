@@ -700,6 +700,7 @@ def _scatter_mask_map_rows(
     EXPERTS: tl.constexpr,
     HIDDEN: tl.constexpr,
     PACKED: tl.constexpr,
+    EXPERT_BITS: tl.constexpr,
     WITH_PROBS: tl.constexpr,
 ):
     # A scalar destination keeps each store contiguous across the hidden axis.
@@ -718,13 +719,13 @@ def _scatter_mask_map_rows(
             for route in range(start, end):
                 if PACKED:
                     item = tl.load(row_map + num_tokens + 1 + route)
-                    destination = item >> 8
+                    destination = item >> EXPERT_BITS
                 else:
                     destination = tl.load(token_map + route * stride_map_slot)
                 if (destination >= 0) & (destination < num_out_tokens):
                     if WITH_PROBS:
                         if PACKED:
-                            expert = item & 255
+                            expert = item & ((1 << EXPERT_BITS) - 1)
                         else:
                             expert = tl.load(token_map + (EXPERTS + route) * stride_map_slot)
                         prob = tl.load(
@@ -737,3 +738,52 @@ def _scatter_mask_map_rows(
                     else:
                         out_values = values
                     tl.store(output + destination.to(tl.int64) * HIDDEN + cols, out_values)
+
+
+@triton.jit(do_not_specialize=["num_tokens"])
+def _row_map_write_compact(
+    routing_map,
+    local_prefix,
+    block_offsets,
+    expert_counts,
+    row_map,
+    num_tokens,
+    EXPERTS: tl.constexpr,
+    EXPERT_BITS: tl.constexpr,
+    WIDTH: tl.constexpr,
+    TOKENS: tl.constexpr,
+    BLOCK_TOKENS: tl.constexpr,
+):
+    """Reuse one vector of absolute expert bases across an entire scan block."""
+    expert = tl.arange(0, WIDTH)
+    in_range = expert < EXPERTS
+    totals = tl.load(expert_counts + expert, in_range, other=0)
+    expert_start = tl.cumsum(totals, axis=0) - totals
+    blocks = (num_tokens - 1) // BLOCK_TOKENS + 1
+    for block in range(tl.program_id(0), blocks, tl.num_programs(0)):
+        offsets = tl.load(block_offsets + block * EXPERTS + expert, in_range, other=0)
+        bases = expert_start + offsets
+        start = block * BLOCK_TOKENS
+        for delta in range(0, tl.minimum(BLOCK_TOKENS, num_tokens - start), TOKENS):
+            first = start + delta
+            # Keep both input loads contiguous, including on a short final tile.
+            # Shift only its origin, ignoring any rows from the preceding block.
+            token = tl.minimum(first, num_tokens - TOKENS) + tl.arange(0, TOKENS)
+            valid = token >= first
+            index = token[:, None] * EXPERTS + expert[None, :]
+            routes = tl.load(routing_map + index, in_range[None, :], other=0).to(tl.int32)
+            prefix = tl.load(local_prefix + index, in_range[None, :], other=0)
+            counts = tl.where(valid, tl.sum(routes, axis=1), 0)
+            row = row_map + token.to(tl.int64) * (2 * EXPERTS + 1)
+            tl.store(row + 2 * EXPERTS, counts, valid)
+
+            # Expert-major positions strictly increase with expert ID. Only the
+            # temporary uses packed keys. The public map retains zero-filled holes.
+            position = bases[None, :] + prefix - 1
+            keys = tl.where(routes != 0, (position << EXPERT_BITS) | expert[None, :], -1)
+            for slot in tl.range(tl.max(counts, 0)):
+                best = tl.max(keys, axis=1)
+                live = valid & (slot < counts)
+                tl.store(row + slot, best >> EXPERT_BITS, live)
+                tl.store(row + EXPERTS + slot, best & ((1 << EXPERT_BITS) - 1), live)
+                keys = tl.where(keys == best[:, None], -1, keys)

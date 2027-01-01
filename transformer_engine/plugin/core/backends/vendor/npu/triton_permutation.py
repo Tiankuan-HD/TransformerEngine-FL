@@ -31,15 +31,18 @@ eager; it surfaces as ``AssertionError: ... incorrect fake`` only under
 from __future__ import annotations
 
 import os
+from functools import lru_cache
 from typing import Optional, Tuple
 
 import torch
 
 
 _NPU_MAX_GRID = 65535
+_MIN_PERSISTENT_ROWS = 4096
 # Indexed loads need address vectors and gather scratch in addition to data.
 _MAP_TILE_ELEMENTS = 4096
 _INDEXED_TILE_ELEMENTS = 1024
+_INT32_MAX = torch.iinfo(torch.int32).max
 
 
 def _token_grid(num_tokens, hidden_tiles):
@@ -64,6 +67,40 @@ def _row_tile_shape(triton, hidden_size):
 
 def _ascending_sum_enabled():
     return os.getenv("NVTE_NPU_MOE_ASCENDING_SUM") == "1"
+
+
+@lru_cache(maxsize=None)
+def _supports_moe_tiles(index):
+    """The UB budgets for compact maps and whole rows are validated on 910C."""
+    from transformer_engine import te_platform
+
+    properties = getattr(te_platform(), "get_device_properties", None)
+    name = getattr(properties(index), "name", None) if callable(properties) else None
+    return isinstance(name, str) and name.startswith(("Ascend910_93", "Ascend910C"))
+
+
+def _moe_fast_path_enabled(device):
+    # Tiling must never select a different order of floating-point additions.
+    return (
+        device.type == "npu"
+        and device.index is not None
+        and os.getenv("NVTE_NPU_MOE_FAST_PATH", "auto") in ("auto", "1")
+        and _supports_moe_tiles(device.index)
+    )
+
+
+def _compact_expert_bits(num_tokens, num_experts):
+    """Return the expert field width if all counts and keys fit signed int32."""
+    routes = num_tokens * num_experts
+    # With one expert the key uses zero expert bits. The inclusive count
+    # still needs to fit even when the last zero-based position would fit.
+    if num_tokens <= 0 or num_experts <= 0 or routes > _INT32_MAX:
+        return None
+    bits = (num_experts - 1).bit_length()
+    # Routing is a mask. Even an all-true mask must fit, independently of
+    # the output allocation hint. The negative key -1 is reserved for holes.
+    max_key = ((routes - 1) << bits) | (num_experts - 1)
+    return bits if max_key <= _INT32_MAX else None
 
 
 def _launch_row_gather(
@@ -193,6 +230,33 @@ def make_row_id_map(
         )
         return row_map
     tokens_per_tile = min(16, elements // width)
+    # This API receives only a mask. Activation width and dtype are unknown here.
+    # Check the integer encoding limits independently of the output allocation hint.
+    expert_bits = _compact_expert_bits(num_tokens, num_experts)
+    if (
+        num_tokens >= _MIN_PERSISTENT_ROWS
+        and expert_bits is not None
+        and routing_map.dtype == torch.bool
+        and routing_map.shape == (num_tokens, num_experts)
+        and routing_map.is_contiguous()
+        and _moe_fast_path_enabled(routing_map.device)
+    ):
+        from .triton_permutation_kernels import _row_map_write_compact
+
+        _row_map_write_compact[_token_grid(num_blocks, 1)](
+            routing_map,
+            local_prefix,
+            block_offsets,
+            expert_counts,
+            row_map,
+            num_tokens,
+            EXPERTS=num_experts,
+            EXPERT_BITS=expert_bits,
+            WIDTH=width,
+            TOKENS=tokens_per_tile,
+            BLOCK_TOKENS=block_tokens,
+        )
+        return row_map
     _row_map_write[(min(triton.cdiv(num_tokens, tokens_per_tile), 512),)](
         routing_map,
         local_prefix,
@@ -272,6 +336,7 @@ def permute_with_mask_map(
             EXPERTS=num_experts,
             HIDDEN=hidden_size,
             PACKED=False,
+            EXPERT_BITS=(num_experts - 1).bit_length(),
             WITH_PROBS=probs is not None,
         )
         return output, permuted_scale, permuted_probs
