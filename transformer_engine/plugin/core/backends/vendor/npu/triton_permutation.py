@@ -37,6 +37,8 @@ import torch
 
 
 _NPU_MAX_GRID = 65535
+# Indexed loads need address vectors and gather scratch in addition to data.
+_INDEXED_TILE_ELEMENTS = 1024
 
 
 def _token_grid(num_tokens, hidden_tiles):
@@ -475,13 +477,14 @@ def make_chunk_sort_map(
 
     ends = torch.empty((num_splits,), dtype=torch.int32, device=split_sizes.device)
     output_starts = torch.empty_like(ends)
+    # The offset kernel scans linear vectors. Accept sliced metadata as well.
     _chunk_sort_offsets[(1,)](
-        split_sizes,
-        sorted_indices,
+        split_sizes.contiguous(),
+        sorted_indices.contiguous(),
         ends,
         output_starts,
         num_splits,
-        triton.next_power_of_2(num_splits),
+        min(_INDEXED_TILE_ELEMENTS, triton.next_power_of_2(num_splits)),
     )
     block = 256
     _chunk_sort_expand[(min(triton.cdiv(num_tokens, block), 64),)](

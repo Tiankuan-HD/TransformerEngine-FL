@@ -234,15 +234,19 @@ def _unpermute_kernel_npu(
 def _chunk_sort_offsets(
     split_sizes, sorted_indices, ends, output_starts, NUM_SPLITS: tl.constexpr, WIDTH: tl.constexpr
 ):
-    slots = tl.arange(0, WIDTH)
-    valid = slots < NUM_SPLITS
-    sizes = tl.load(split_sizes + slots, mask=valid, other=0).to(tl.int32)
-    ends_in_input_order = tl.cumsum(sizes)
-    chunks = tl.load(sorted_indices + slots, mask=valid, other=0).to(tl.int32)
-    reordered_sizes = tl.load(split_sizes + chunks, mask=valid, other=0).to(tl.int32)
-    starts_in_output_order = tl.cumsum(reordered_sizes) - reordered_sizes
-    tl.store(ends + slots, ends_in_input_order, mask=valid)
-    tl.store(output_starts + chunks, starts_in_output_order, mask=valid)
+    # Scan both source and destination order with bounded gather scratch.
+    before = 0
+    after = 0
+    for start in range(0, NUM_SPLITS, WIDTH):
+        slots = start + tl.arange(0, WIDTH)
+        valid = slots < NUM_SPLITS
+        sizes = tl.load(split_sizes + slots, mask=valid, other=0).to(tl.int32)
+        chunks = tl.load(sorted_indices + slots, mask=valid, other=0).to(tl.int32)
+        ordered = tl.load(split_sizes + chunks, mask=valid, other=0).to(tl.int32)
+        tl.store(ends + slots, before + tl.cumsum(sizes), mask=valid)
+        tl.store(output_starts + chunks, after + tl.cumsum(ordered) - ordered, mask=valid)
+        before += tl.sum(sizes, axis=0)
+        after += tl.sum(ordered, axis=0)
 
 
 @triton.jit(do_not_specialize=["num_tokens"])
@@ -265,12 +269,17 @@ def _chunk_sort_expand(
         # Upper bound on the inclusive ends skips all empty chunks.
         for _ in tl.range(0, SEARCH_STEPS):
             mid = (lo + hi) // 2
-            advance = tl.load(ends + mid, mask=valid & (mid < NUM_SPLITS), other=2147483647) <= rows
+            # A masked gather can still materialize each address on Ascend.
+            probe = tl.minimum(mid, NUM_SPLITS - 1)
+            advance = (
+                tl.load(ends + probe, mask=valid & (mid < NUM_SPLITS), other=2147483647) <= rows
+            )
             lo = tl.where(advance, mid + 1, lo)
             hi = tl.where(advance, hi, mid)
         found = valid & (lo < NUM_SPLITS)
-        input_start = tl.load(ends + lo - 1, mask=found & (lo > 0), other=0)
-        output_start = tl.load(output_starts + lo, mask=found, other=0)
+        previous = tl.maximum(lo - 1, 0)
+        input_start = tl.load(ends + previous, mask=found & (lo > 0), other=0)
+        output_start = tl.load(output_starts + tl.minimum(lo, NUM_SPLITS - 1), mask=found, other=0)
         dst_rows = rows - input_start + output_start
         tl.store(mapping + rows, dst_rows, mask=rows < num_tokens)
 
@@ -314,7 +323,7 @@ def _sort_chunks_by_map_kernel_npu(
         else:
             src_row = tl.load(row_id_map_ptr + pid_t).to(tl.int64)
             dst_row = pid_t.to(tl.int64)
-        current_offset = pid_h * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+        current_offset = (pid_h * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)).to(tl.int64)
         mask = current_offset < hidden_size
         input_offsets = src_row * stride_input_token + current_offset * stride_input_hidden
         output_offsets = dst_row * stride_output_token + current_offset * stride_output_hidden

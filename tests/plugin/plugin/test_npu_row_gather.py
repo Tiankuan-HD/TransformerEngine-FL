@@ -21,6 +21,7 @@ from transformer_engine.plugin.core.backends.vendor.npu.triton_permutation impor
     _launch_row_gather,
 )
 from transformer_engine.plugin.core.backends.vendor.npu.triton_permutation_kernels import (
+    _chunk_sort_expand,
     _scatter_mask_map_rows,
 )
 
@@ -152,6 +153,18 @@ def test_other_gather_shapes_keep_working(n, h, dtype):
     torch.testing.assert_close(actual, x.index_select(0, source.long()), rtol=0, atol=0)
 
 
+def _record_launches(request, kernel, *fields):
+    # Observe real launches without replacing run or retaining device tensors.
+    calls = []
+
+    def record(*_args, **meta):
+        calls.append(tuple(meta[name] for name in fields))
+
+    kernel.add_pre_run_hook(record)
+    request.addfinalizer(lambda: kernel.pre_run_hooks.remove(record))
+    return calls
+
+
 def _set_sum_order(monkeypatch, flag):
     key = "NVTE_NPU_MOE_ASCENDING_SUM"
     if flag is None:
@@ -223,3 +236,56 @@ def test_mask_map_expert_sum_order(monkeypatch, flag, h, e, dtype, ascending):
         first = rows[2].float() * 0.5 + rows[1].float() + rows[0].float()
         expected[0] = first.to(dtype).repeat(h // 2)
         _exact(merged, expected)
+
+
+@pytest.mark.parametrize(
+    "sizes",
+    [
+        pytest.param([1], id="first"),
+        pytest.param([0, 0, 256, 0, 1, 0], id="empty"),
+        pytest.param([0, 1] + [0] * 249 + [257, 0, 51467, 0, 0], id="tail51725"),
+    ],
+)
+def test_chunk_search_boundaries(request, monkeypatch, sizes):
+    """The binary-search loads must be safe even with all optimizations disabled."""
+    _set_sum_order(monkeypatch, None)
+    launches = _record_launches(request, _chunk_sort_expand)
+    n = sum(sizes)
+    order = torch.arange(len(sizes) - 1, -1, -1)
+    source = torch.cat(torch.arange(n).split(sizes)[::-1])
+    x = (torch.arange(n) % 127).bfloat16()[:, None].repeat(1, 32)
+    p = torch.arange(n, dtype=torch.float32)
+    a, b = x.to("npu").requires_grad_(), p.to("npu").requires_grad_()
+    y, q = moe_sort_chunks_by_index_with_probs(
+        a, b, torch.tensor(sizes, device="npu", dtype=torch.int64), order.to("npu")
+    )
+    _exact(y, x[source])
+    _exact(q, p[source])
+    dx, dp = torch.autograd.grad((y, q), (a, b), (a.detach(), b.detach()))
+    inverse = source.argsort()
+    _exact(dx, x[inverse])
+    _exact(dp, p[inverse])
+    assert len(launches) == 1
+
+
+@pytest.mark.parametrize("splits", [3, 1025, 8193])
+def test_chunk_sort_strided_metadata_and_prefix_carry(splits):
+    """Non-contiguous chunk counts and order must span every scan tile."""
+    sizes = torch.zeros(splits, dtype=torch.int64)
+    sizes[[0, 1, -1]] = torch.tensor([1, 1, 2])
+    order = torch.arange(splits - 1, -1, -1)
+    # The unused slots are valid but refer to the wrong chunk.
+    metadata = torch.zeros(splits, 4, dtype=torch.int64)
+    metadata[:, 0] = sizes
+    metadata[:, 2] = order
+    device = metadata.to("npu")
+    x = torch.arange(4, dtype=torch.bfloat16)[:, None].repeat(1, 32)
+    p = torch.arange(4, dtype=torch.float32)
+    a, b = x.to("npu").requires_grad_(), p.to("npu").requires_grad_()
+    y, q = moe_sort_chunks_by_index_with_probs(a, b, device[:, 0], device[:, 2])
+    source = torch.tensor([2, 3, 1, 0])
+    _exact(y, x[source])
+    _exact(q, p[source])
+    dx, dp = torch.autograd.grad((y, q), (a, b), (a.detach(), b.detach()))
+    _exact(dx, x[source.argsort()])
+    _exact(dp, p[source.argsort()])
