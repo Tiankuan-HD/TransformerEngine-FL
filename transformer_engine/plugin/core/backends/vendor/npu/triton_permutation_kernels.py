@@ -66,14 +66,13 @@ def _permute_kernel_npu(
     hidden_tiles = tl.cdiv(hidden_size, BLOCK_SIZE)
     task_count = npu_token_count * hidden_tiles
     for task in range(tl.program_id(0), task_count, tl.num_programs(0)):
-        pid_t = task % npu_token_count
+        pid_t = (task % npu_token_count).to(tl.int64)
         pid_h = task // npu_token_count
         expert_idx = 0
-        cur_off = pid_h * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+        cur_off = (pid_h * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)).to(tl.int64)
         mask = cur_off < hidden_size
 
-        src_row = pid_t.to(tl.int64)
-        input_off = src_row * stride_input_token + cur_off * stride_input_hidden
+        input_off = pid_t * stride_input_token + cur_off * stride_input_hidden
         inp = tl.load(input_ptr + input_off, mask=mask)
         if PERMUTE_SCALE:
             mask_scale = cur_off < scale_hidden_dim
@@ -104,7 +103,7 @@ def _permute_kernel_npu(
                 )
                 tl.store(permuted_scale_ptr + permuted_scale_off, scale, mask=mask_scale)
             if PERMUTE_PROBS:
-                prob_off = pid_t * stride_probs_token + expert_idx * stride_probs_expert
+                prob_off = pid_t * stride_probs_token + expert_idx.to(tl.int64) * stride_probs_expert
                 prob = tl.load(probs_ptr + prob_off)
                 if pid_h == 0:
                     permuted_prob_off = dst_row * stride_permuted_probs_token
@@ -164,22 +163,19 @@ def _unpermute_kernel_npu(
     hidden_tiles = tl.cdiv(hidden_size, BLOCK_SIZE)
     task_count = npu_token_count * hidden_tiles
     for task in range(tl.program_id(0), task_count, tl.num_programs(0)):
-        pid_t = task % npu_token_count
+        pid_t = (task % npu_token_count).to(tl.int64)
         pid_h = task // npu_token_count
         expert_idx = 0
-        current_offset = pid_h * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+        current_offset = (pid_h * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)).to(tl.int64)
         mask = current_offset < hidden_size
         if PERMUTE_PROBS:
             # write 0.0 to probs_grad that are not routed
             if pid_h == 0:
-                map_load_off = tl.arange(0, PROBS_LOAD_WIDTH)
-                unpermuted_prob_off = (
-                    pid_t * stride_unpermuted_probs_token
-                    + stride_unpermuted_probs_expert * map_load_off
-                )
-                tl.store(
-                    unpermuted_probs_ptr + unpermuted_prob_off, 0.0, mask=map_load_off < num_experts
-                )
+                # Bound the zero-fill tile even when a sparse mask spans many experts.
+                prob_row = unpermuted_probs_ptr + pid_t * stride_unpermuted_probs_token
+                for start in range(0, num_experts, PROBS_LOAD_WIDTH):
+                    col = start + tl.arange(0, PROBS_LOAD_WIDTH)
+                    tl.store(prob_row + col * stride_unpermuted_probs_expert, 0.0, col < num_experts)
         accumulator = tl.zeros((BLOCK_SIZE,), dtype=compute_type)
         n_routed = tl.load(
             row_id_map_ptr
@@ -205,7 +201,8 @@ def _unpermute_kernel_npu(
             inp = inp.to(compute_type)
             if WITH_MERGING_PROBS:
                 merging_prob_off = (
-                    pid_t * stride_merging_probs_token + expert_idx * stride_merging_probs_expert
+                    pid_t * stride_merging_probs_token
+                    + expert_idx.to(tl.int64) * stride_merging_probs_expert
                 )
                 merging_prob = tl.load(merging_probs_ptr + merging_prob_off).to(compute_type)
                 inp *= merging_prob
@@ -219,14 +216,13 @@ def _unpermute_kernel_npu(
                     )
                     unpermuted_prob_off = (
                         pid_t * stride_unpermuted_probs_token
-                        + expert_idx * stride_unpermuted_probs_expert
+                        + expert_idx.to(tl.int64) * stride_unpermuted_probs_expert
                     )
                     permuted_prob_off = src_row * stride_permuted_probs_token
                     prob = tl.load(permuted_probs_ptr + permuted_prob_off)
                     tl.store(unpermuted_probs_ptr + unpermuted_prob_off, prob)
         accumulator = accumulator.to(data_type)
-        dst_row = pid_t.to(tl.int64)
-        output_off = dst_row * stride_output_token + current_offset * stride_output_hidden
+        output_off = pid_t * stride_output_token + current_offset * stride_output_hidden
         tl.store(output_ptr + output_off, accumulator, mask=mask)
 
 
@@ -418,7 +414,7 @@ def _gather_permutation_rows(
             if MASK_MAP:
                 expert = tl.load(expert_rows + rows, valid, other=0)
                 prob = tl.load(
-                    probs + src * stride_probs_row + expert * stride_probs_expert,
+                    probs + src * stride_probs_row + expert.to(tl.int64) * stride_probs_expert,
                     valid,
                     other=0,
                 )
@@ -507,7 +503,7 @@ def _combine_mask_map_rows(
                 weight = tl.load(
                     weights
                     + rows.to(tl.int64) * stride_weight_token
-                    + expert * stride_weight_expert,
+                    + expert.to(tl.int64) * stride_weight_expert,
                     active,
                     other=0,
                 ).to(tl.float32)
@@ -536,26 +532,31 @@ def _row_map_scan_blocks(
     COLUMNS: tl.constexpr,
 ):
     """Scan disjoint token blocks, retaining their per-expert totals."""
-    token_block = tl.program_id(0)
-    expert = tl.program_id(1) * COLUMNS + tl.arange(0, COLUMNS)
-    token = token_block * TOKENS + tl.arange(0, TOKENS)
-    valid = (token[:, None] < num_tokens) & (expert[None, :] < EXPERTS)
-    routes = tl.load(
-        routing_map + token.to(tl.int64)[:, None] * stride_token + expert[None, :] * stride_expert,
-        valid,
-        other=0,
-    ).to(tl.int32)
-    prefix = tl.cumsum(routes, axis=0)
-    tl.store(
-        local_prefix + token.to(tl.int64)[:, None] * EXPERTS + expert[None, :],
-        prefix,
-        valid,
-    )
-    tl.store(
-        block_counts + token_block * EXPERTS + expert,
-        tl.sum(routes, axis=0),
-        expert < EXPERTS,
-    )
+    expert_tiles: tl.constexpr = tl.cdiv(EXPERTS, COLUMNS)
+    blocks = (num_tokens - 1) // TOKENS + 1
+    for task in range(tl.program_id(0), blocks * expert_tiles, tl.num_programs(0)):
+        token_block = task // expert_tiles
+        expert = (task % expert_tiles) * COLUMNS + tl.arange(0, COLUMNS)
+        token = token_block * TOKENS + tl.arange(0, TOKENS)
+        valid = (token[:, None] < num_tokens) & (expert[None, :] < EXPERTS)
+        routes = tl.load(
+            routing_map
+            + token.to(tl.int64)[:, None] * stride_token
+            + expert.to(tl.int64)[None, :] * stride_expert,
+            valid,
+            other=0,
+        ).to(tl.int32)
+        prefix = tl.cumsum(routes, axis=0)
+        tl.store(
+            local_prefix + token.to(tl.int64)[:, None] * EXPERTS + expert[None, :],
+            prefix,
+            valid,
+        )
+        tl.store(
+            block_counts + token_block * EXPERTS + expert,
+            tl.sum(routes, axis=0),
+            expert < EXPERTS,
+        )
 
 
 @triton.jit
@@ -568,12 +569,62 @@ def _row_map_block_offsets(
     WIDTH: tl.constexpr,
 ):
     """Scan block totals independently for each expert."""
-    expert = tl.program_id(0)
-    block = tl.arange(0, WIDTH)
-    counts = tl.load(block_counts + block * EXPERTS + expert, block < BLOCKS, other=0)
-    prefix = tl.cumsum(counts, axis=0)
-    tl.store(block_offsets + block * EXPERTS + expert, prefix - counts, block < BLOCKS)
-    tl.store(expert_counts + expert, tl.sum(counts, axis=0))
+    for expert in range(tl.program_id(0), EXPERTS, tl.num_programs(0)):
+        # Bound the strided load even when the number of blocks is very large.
+        carry = 0
+        for start in range(0, BLOCKS, WIDTH):
+            block = start + tl.arange(0, WIDTH)
+            index = block * EXPERTS + expert
+            counts = tl.load(block_counts + index, block < BLOCKS, other=0)
+            prefix = tl.cumsum(counts, axis=0)
+            tl.store(block_offsets + index, carry + prefix - counts, block < BLOCKS)
+            carry += tl.sum(counts, axis=0)
+        tl.store(expert_counts + expert, carry)
+
+
+@triton.jit(do_not_specialize=["num_tokens"])
+def _row_map_write_tiled(
+    routing_map,
+    local_prefix,
+    block_offsets,
+    expert_counts,
+    row_map,
+    num_tokens,
+    stride_token,
+    stride_expert,
+    EXPERTS: tl.constexpr,
+    WIDTH: tl.constexpr,
+    BLOCK_TOKENS: tl.constexpr,
+):
+    """One token per program for expert vectors larger than a single UB tile."""
+    tiles: tl.constexpr = tl.cdiv(EXPERTS, WIDTH)
+    lanes = tl.arange(0, WIDTH)
+    # Global output positions increase with the expert ID, but public slots
+    # list the experts in descending order. Carry both prefixes across tiles.
+    total = 0
+    for start in range(0, EXPERTS, WIDTH):
+        expert = start + lanes
+        total += tl.sum(tl.load(expert_counts + expert, expert < EXPERTS, other=0), axis=0)
+    for token in range(tl.program_id(0), num_tokens, tl.num_programs(0)):
+        row = row_map + token.to(tl.int64) * (2 * EXPERTS + 1)
+        remaining = total
+        used = 0
+        for step in range(tiles):
+            expert = (tiles - 1 - step) * WIDTH + lanes
+            valid = expert < EXPERTS
+            counts = tl.load(expert_counts + expert, valid, other=0)
+            remaining -= tl.sum(counts, axis=0)
+            bases = remaining + tl.cumsum(counts, axis=0) - counts
+            mask = routing_map + token.to(tl.int64) * stride_token
+            routes = tl.load(mask + expert.to(tl.int64) * stride_expert, valid, other=0).to(tl.int32)
+            used += tl.sum(routes, axis=0)
+            slot = used - tl.cumsum(routes, axis=0)
+            local = tl.load(local_prefix + token.to(tl.int64) * EXPERTS + expert, valid, other=0)
+            offsets = block_offsets + (token // BLOCK_TOKENS) * EXPERTS
+            offset = tl.load(offsets + expert, valid, other=0)
+            tl.store(row + slot, bases + offset + local - 1, routes != 0)
+            tl.store(row + EXPERTS + slot, expert, routes != 0)
+        tl.store(row + 2 * EXPERTS, used)
 
 
 @triton.jit(do_not_specialize=["num_tokens"])
@@ -602,7 +653,7 @@ def _row_map_write(
         routes = tl.load(
             routing_map
             + token.to(tl.int64)[:, None] * stride_token
-            + expert[None, :] * stride_expert,
+            + expert.to(tl.int64)[None, :] * stride_expert,
             valid,
             other=0,
         ).to(tl.int32)
@@ -679,7 +730,7 @@ def _scatter_mask_map_rows(
                         prob = tl.load(
                             probs
                             + token.to(tl.int64) * stride_probs_token
-                            + expert * stride_probs_expert
+                            + expert.to(tl.int64) * stride_probs_expert
                         )
                         out_values = tl.where(prob == 0, 0, values)
                         tl.store(output_probs + destination, prob)

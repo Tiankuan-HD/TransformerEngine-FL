@@ -19,9 +19,12 @@ from transformer_engine.pytorch.permutation import (
 )
 from transformer_engine.plugin.core.backends.vendor.npu.triton_permutation import (
     _launch_row_gather,
+    make_row_id_map,
 )
 from transformer_engine.plugin.core.backends.vendor.npu.triton_permutation_kernels import (
     _chunk_sort_expand,
+    _row_map_write,
+    _row_map_write_tiled,
     _scatter_mask_map_rows,
 )
 
@@ -238,6 +241,39 @@ def test_mask_map_expert_sum_order(monkeypatch, flag, h, e, dtype, ascending):
         _exact(merged, expected)
 
 
+@pytest.mark.parametrize("flag", ["1", "0"], ids=["on", "off"])
+@pytest.mark.parametrize(
+    "t,e,stride,dtype,width",
+    [
+        (4097, 1025, 2, torch.bool, 1024),
+        (129, 1027, 3, torch.int32, 1024),
+        (257, 8193, 1, torch.bool, 4096),
+        (130, 4097, 1, torch.int32, 4096),
+    ],
+)
+def test_wide_mask(request, monkeypatch, flag, t, e, stride, dtype, width):
+    """Check both prefix carries, the expert tail and holes between active routes."""
+    _set_sum_order(monkeypatch, flag)
+    tiled = _record_launches(request, _row_map_write_tiled, "WIDTH")
+    general = _record_launches(request, _row_map_write)
+    storage = torch.ones(t, e * stride, dtype=torch.bool)  # Poison unused columns.
+    mask = storage[:, ::stride]
+    mask.zero_()
+    mask[1:, 0] = True
+    mask[1, [width - 1, width, e - 1]] = True
+    mask[127:129, -1] = True
+    mask[-1] = True
+    actual = make_row_id_map(storage.to("npu", dtype=dtype)[:, ::stride], t, e)
+    expected = torch.zeros(t, 2 * e + 1, dtype=torch.int32)
+    expert, src = mask.T.nonzero(as_tuple=True)
+    expected[:, -1] = mask.sum(1)
+    slot = expected[src, -1] - mask.cumsum(1, dtype=torch.int32)[src, expert]
+    expected[src, slot] = torch.arange(src.numel(), dtype=torch.int32)
+    expected[src, e + slot] = expert.int()
+    _exact(actual, expected)
+    assert tiled == [(width,)] and not general
+
+
 @pytest.mark.parametrize(
     "sizes",
     [
@@ -268,6 +304,32 @@ def test_chunk_search_boundaries(request, monkeypatch, sizes):
     assert len(launches) == 1
 
 
+@pytest.mark.parametrize("flag", ["1", "0"], ids=["on", "off"])
+@pytest.mark.parametrize("experts", [1025, 4097, 8193, 65537])
+def test_wide_probability_backward(monkeypatch, flag, experts):
+    """A sparse row needs zero gradients even beyond the first probability tile."""
+    _set_sum_order(monkeypatch, flag)
+    tokens, hidden = 7, 32
+    mask = torch.zeros(tokens, experts, dtype=torch.bool)
+    mask[1:, [0, 1, experts // 2, experts - 1]] = True
+    mask[-1, [experts // 2 - 1, experts - 2]] = True
+    col, row = mask.T.nonzero(as_tuple=True)
+    x = torch.arange(tokens, dtype=torch.bfloat16)[:, None].repeat(1, hidden)
+    probs = torch.arange(1, 2 * experts * tokens + 1, dtype=torch.float32).view(tokens, -1)
+    a = x.to("npu").requires_grad_()
+    p = probs.to("npu")[:, ::2].requires_grad_()
+    y, q, mapping = moe_permute_with_probs(a, p, mask.to("npu"), row.numel())
+    _exact(y, x[row])
+    _exact(q, probs[row, 2 * col])
+    _exact(moe_unpermute(y, mapping, restore_shape=x.shape), x * mask.sum(1, keepdim=True))
+    values = torch.arange(1, row.numel() + 1, dtype=torch.float32)
+    dx, dp = torch.autograd.grad((y, q), (a, p), (torch.ones_like(y), values.to("npu")))
+    expected = torch.zeros_like(mask, dtype=torch.float32)
+    expected[row, col] = values
+    _exact(dp, expected)
+    _exact(dx, mask.sum(1, keepdim=True).expand_as(x).bfloat16())
+
+
 @pytest.mark.parametrize("splits", [3, 1025, 8193])
 def test_chunk_sort_strided_metadata_and_prefix_carry(splits):
     """Non-contiguous chunk counts and order must span every scan tile."""
@@ -289,3 +351,12 @@ def test_chunk_sort_strided_metadata_and_prefix_carry(splits):
     dx, dp = torch.autograd.grad((y, q), (a, b), (a.detach(), b.detach()))
     _exact(dx, x[source.argsort()])
     _exact(dp, p[source.argsort()])
+
+
+def test_unpermute_checks_token_extent_before_launch():
+    x = torch.ones(4, 32, dtype=torch.bfloat16, device="npu")
+    mask = torch.ones((4, 2), dtype=torch.bool, device="npu")
+    y, mapping = moe_permute(x, mask, num_out_tokens=8)
+    with pytest.raises(ValueError, match="restore_shape"):
+        moe_unpermute(y, mapping)
+    _exact(moe_unpermute(y, mapping, restore_shape=x.shape), torch.full_like(x.cpu(), 2))

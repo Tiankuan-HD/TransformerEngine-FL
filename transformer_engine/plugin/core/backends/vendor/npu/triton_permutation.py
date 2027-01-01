@@ -38,6 +38,7 @@ import torch
 
 _NPU_MAX_GRID = 65535
 # Indexed loads need address vectors and gather scratch in addition to data.
+_MAP_TILE_ELEMENTS = 4096
 _INDEXED_TILE_ELEMENTS = 1024
 
 
@@ -144,6 +145,7 @@ def make_row_id_map(
     block_tokens = 128
     block_experts = 16
     num_blocks = triton.cdiv(num_tokens, block_tokens)
+    width = triton.next_power_of_2(num_experts)
     local_prefix = torch.empty(
         (num_tokens, num_experts), dtype=torch.int32, device=routing_map.device
     )
@@ -152,7 +154,7 @@ def make_row_id_map(
     )
     block_offsets = torch.empty_like(block_counts)
     expert_counts = torch.empty((num_experts,), dtype=torch.int32, device=routing_map.device)
-    _row_map_scan_blocks[(num_blocks, triton.cdiv(num_experts, block_experts))](
+    _row_map_scan_blocks[_token_grid(num_blocks, triton.cdiv(num_experts, block_experts))](
         routing_map,
         local_prefix,
         block_counts,
@@ -163,15 +165,34 @@ def make_row_id_map(
         TOKENS=block_tokens,
         COLUMNS=block_experts,
     )
-    _row_map_block_offsets[(num_experts,)](
+    _row_map_block_offsets[_token_grid(num_experts, 1)](
         block_counts,
         block_offsets,
         expert_counts,
         BLOCKS=num_blocks,
         EXPERTS=num_experts,
-        WIDTH=triton.next_power_of_2(num_blocks),
+        WIDTH=min(triton.next_power_of_2(num_blocks), _INDEXED_TILE_ELEMENTS),
     )
-    tokens_per_tile = 16
+    # Include the masked tail in the UB footprint. Bound both axes for strided masks.
+    elements = _MAP_TILE_ELEMENTS if routing_map.stride(1) == 1 else _INDEXED_TILE_ELEMENTS
+    if width > elements:
+        from .triton_permutation_kernels import _row_map_write_tiled
+
+        _row_map_write_tiled[_token_grid(num_tokens, 1)](
+            routing_map,
+            local_prefix,
+            block_offsets,
+            expert_counts,
+            row_map,
+            num_tokens,
+            routing_map.stride(0),
+            routing_map.stride(1),
+            EXPERTS=num_experts,
+            WIDTH=elements,
+            BLOCK_TOKENS=block_tokens,
+        )
+        return row_map
+    tokens_per_tile = min(16, elements // width)
     _row_map_write[(min(triton.cdiv(num_tokens, tokens_per_tile), 512),)](
         routing_map,
         local_prefix,
@@ -182,7 +203,7 @@ def make_row_id_map(
         routing_map.stride(0),
         routing_map.stride(1),
         EXPERTS=num_experts,
-        WIDTH=triton.next_power_of_2(num_experts),
+        WIDTH=width,
         TOKENS=tokens_per_tile,
         BLOCK_TOKENS=block_tokens,
     )
@@ -347,6 +368,11 @@ def unpermute_with_mask_map(
 
     from .triton_permutation_kernels import _unpermute_kernel_npu
 
+    # A multi-route input can have more rows than the original tokens. Never
+    # infer a larger row-map extent from its permuted activation count.
+    if row_id_map.shape != (num_tokens, 2 * num_experts + 1) or inp.shape[1] != hidden_size:
+        raise ValueError("restore_shape must match the original token count and hidden size")
+
     # The public mask map stores descending expert IDs. For the opt-in BF16
     # path, reproduce the original expert-major scatter_add reduction order.
     ascending_experts = (
@@ -430,7 +456,7 @@ def unpermute_with_mask_map(
         unpermuted_probs,
         num_experts,
         hidden_size,
-        PROBS_LOAD_WIDTH=triton.next_power_of_2(num_experts),
+        PROBS_LOAD_WIDTH=min(_MAP_TILE_ELEMENTS, triton.next_power_of_2(num_experts)),
         WITH_MERGING_PROBS=merging_probs is not None,
         PERMUTE_PROBS=permuted_probs is not None,
         FUSION_UNPAD=pad_offsets is not None,
